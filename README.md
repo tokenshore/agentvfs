@@ -176,10 +176,9 @@ Full documentation is available at **[docs.neullabs.com/agentvfs](https://docs.n
 - [Proxy Boundary](https://docs.neullabs.com/agentvfs/proxy-boundary) — Execution model and policy
 - [Command Reference](https://docs.neullabs.com/agentvfs/reference/commands) — All CLI commands
 
-## Part of the tokenshore software factory
+## Related projects
 
-agentvfs makes every factory workspace recoverable: checkpoint, fork, roll back. See [tokenshore/factory](https://github.com/tokenshore/factory) for how
-the parts fit together.
+agentvfs stands on its own: nothing here requires any other project. It is maintained in the [tokenshore](https://github.com/tokenshore) organization alongside other tools for building software with AI agents.
 
 ## License
 
