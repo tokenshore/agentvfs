@@ -6,7 +6,7 @@ This package is the Python wrapper for the AgentVFS (`avfs`) CLI. The PyPI distr
 
 - **Website:** https://agentvfs.neullabs.com
 - **Documentation:** https://docs.neullabs.com/agentvfs
-- **GitHub:** https://github.com/neul-labs/agentvfs
+- **GitHub:** https://github.com/tokenshore/agentvfs
 
 ## Install
 

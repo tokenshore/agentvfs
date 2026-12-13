@@ -26,7 +26,7 @@ VERSION=""
 DRY_RUN=false
 SKIP_BUILD=false
 TARGETS=""
-REPO="neul-labs/agentvfs"
+REPO="tokenshore/agentvfs"
 BINARY_NAME="avfs"
 
 # All supported targets
@@ -311,7 +311,7 @@ Sandboxed filesystem for AI agents.
 
 \`\`\`bash
 # Quick install
-curl -sSfL https://raw.githubusercontent.com/neul-labs/agentvfs/main/scripts/install.sh | bash
+curl -sSfL https://raw.githubusercontent.com/tokenshore/agentvfs/main/scripts/install.sh | bash
 
 # Or from crates.io
 cargo install agentvfs

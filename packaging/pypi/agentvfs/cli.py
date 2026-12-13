@@ -38,7 +38,7 @@ import zipfile
 from importlib.metadata import PackageNotFoundError, version as _pkg_version
 from pathlib import Path
 
-REPO = "neul-labs/agentvfs"
+REPO = "tokenshore/agentvfs"
 DIST_NAME = "agentvfs-cli"
 
 # (platform.system(), platform.machine()) -> (release archive slug, extension).
