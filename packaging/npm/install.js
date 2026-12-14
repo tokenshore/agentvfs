@@ -4,7 +4,7 @@ const path = require('path');
 const https = require('https');
 const { execSync } = require('child_process');
 
-const REPO = 'neul-labs/agentvfs';
+const REPO = 'tokenshore/agentvfs';
 const BINARY_NAME = 'avfs';
 
 function getPlatform() {

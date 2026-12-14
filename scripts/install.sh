@@ -2,7 +2,7 @@
 # install.sh - Install avfs (agentvfs) binary
 #
 # Usage:
-#   curl -sSfL https://raw.githubusercontent.com/neul-labs/agentvfs/main/scripts/install.sh | bash
+#   curl -sSfL https://raw.githubusercontent.com/tokenshore/agentvfs/main/scripts/install.sh | bash
 #   ./scripts/install.sh [OPTIONS]
 #
 # Options:
@@ -16,7 +16,7 @@
 set -e
 
 # Configuration
-REPO="neul-labs/agentvfs"
+REPO="tokenshore/agentvfs"
 BINARY_NAME="avfs"
 DEFAULT_VERSION="latest"
 
@@ -74,7 +74,7 @@ show_help() {
 Install avfs (agentvfs) - Virtual filesystem CLI for AI agents
 
 Usage:
-  curl -sSfL https://raw.githubusercontent.com/neul-labs/agentvfs/main/scripts/install.sh | bash
+  curl -sSfL https://raw.githubusercontent.com/tokenshore/agentvfs/main/scripts/install.sh | bash
   ./scripts/install.sh [OPTIONS]
 
 Options:
@@ -87,7 +87,7 @@ Options:
 
 Examples:
   # Install latest version
-  curl -sSfL https://raw.githubusercontent.com/neul-labs/agentvfs/main/scripts/install.sh | bash
+  curl -sSfL https://raw.githubusercontent.com/tokenshore/agentvfs/main/scripts/install.sh | bash
 
   # Install specific version
   ./scripts/install.sh --version 0.1.0

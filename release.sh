@@ -19,7 +19,7 @@
 
 set -e
 
-REPO="neul-labs/agentvfs"
+REPO="tokenshore/agentvfs"
 BINARY_NAME="avfs"
 
 # Files the CI workflow must publish to the GitHub release before we publish

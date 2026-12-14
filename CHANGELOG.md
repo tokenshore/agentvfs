@@ -48,5 +48,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Symlink security checks on import
 - Quota enforcement to prevent runaway usage
 
-[Unreleased]: https://github.com/neul-labs/agentvfs/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/neul-labs/agentvfs/releases/tag/v0.1.0
+[Unreleased]: https://github.com/tokenshore/agentvfs/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/tokenshore/agentvfs/releases/tag/v0.1.0

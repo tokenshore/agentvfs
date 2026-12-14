@@ -2,7 +2,7 @@
 # AgentVFS (avfs) Installation Script
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/neul-labs/agentvfs/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/tokenshore/agentvfs/main/install.sh | bash
 #
 # Options:
 #   --version VERSION    Install specific version (default: latest)
@@ -15,7 +15,7 @@
 set -e
 
 # Configuration
-REPO="neul-labs/agentvfs"
+REPO="tokenshore/agentvfs"
 BINARY_NAME="avfs"
 DEFAULT_PREFIX="$HOME/.local"
 

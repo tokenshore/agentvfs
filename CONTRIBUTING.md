@@ -24,7 +24,7 @@ Please be respectful and constructive in all interactions. We welcome contributo
 
 3. Add the upstream remote:
    ```bash
-   git remote add upstream https://github.com/neul-labs/agentvfs.git
+   git remote add upstream https://github.com/tokenshore/agentvfs.git
    ```
 
 4. Build the project:

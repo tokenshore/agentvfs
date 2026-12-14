@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://agentvfs.neullabs.com">Website</a> ·
   <a href="https://docs.neullabs.com/agentvfs">Documentation</a> ·
-  <a href="https://github.com/neul-labs/agentvfs">GitHub</a>
+  <a href="https://github.com/tokenshore/agentvfs">GitHub</a>
 </p>
 
 ---
@@ -175,6 +175,10 @@ Full documentation is available at **[docs.neullabs.com/agentvfs](https://docs.n
 - [Agent Integration](https://docs.neullabs.com/agentvfs/agent-integration) — Building agents with agentvfs
 - [Proxy Boundary](https://docs.neullabs.com/agentvfs/proxy-boundary) — Execution model and policy
 - [Command Reference](https://docs.neullabs.com/agentvfs/reference/commands) — All CLI commands
+
+## Related projects
+
+agentvfs stands on its own: nothing here requires any other project. It is maintained in the [tokenshore](https://github.com/tokenshore) organization alongside other tools for building software with AI agents.
 
 ## License
 

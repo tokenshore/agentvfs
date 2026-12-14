@@ -37,7 +37,7 @@ Those pieces are currently exposed as lower-level commands. The roadmap now shif
 
 ```bash
 # Shell installer (recommended)
-curl -sSfL https://raw.githubusercontent.com/neul-labs/agentvfs/main/install.sh | bash
+curl -sSfL https://raw.githubusercontent.com/tokenshore/agentvfs/main/install.sh | bash
 
 # Or pick a package manager:
 cargo install agentvfs

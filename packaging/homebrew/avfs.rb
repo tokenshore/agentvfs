@@ -1,10 +1,10 @@
 class Avfs < Formula
   desc "Virtual filesystem CLI backed by embedded databases for AI agents"
-  homepage "https://github.com/neul-labs/agentvfs"
-  url "https://github.com/neul-labs/agentvfs/archive/refs/tags/v0.1.0.tar.gz"
+  homepage "https://github.com/tokenshore/agentvfs"
+  url "https://github.com/tokenshore/agentvfs/archive/refs/tags/v0.1.0.tar.gz"
   sha256 "PLACEHOLDER_SHA256"
   license "MIT"
-  head "https://github.com/neul-labs/agentvfs.git", branch: "main"
+  head "https://github.com/tokenshore/agentvfs.git", branch: "main"
 
   depends_on "rust" => :build
 

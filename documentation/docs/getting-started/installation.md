@@ -16,7 +16,7 @@ Whatever you pick, the resulting CLI is identical: `avfs --version`, `avfs vault
 The fastest path:
 
 ```bash
-curl -sSfL https://raw.githubusercontent.com/neul-labs/agentvfs/main/install.sh | bash
+curl -sSfL https://raw.githubusercontent.com/tokenshore/agentvfs/main/install.sh | bash
 ```
 
 The script tries pre-built binaries first, falls back to `cargo install` if no archive matches your platform, then falls back to building from source.
@@ -24,7 +24,7 @@ The script tries pre-built binaries first, falls back to `cargo install` if no a
 ### With optional features
 
 ```bash
-curl -sSfL https://raw.githubusercontent.com/neul-labs/agentvfs/main/install.sh | \
+curl -sSfL https://raw.githubusercontent.com/tokenshore/agentvfs/main/install.sh | \
     bash -s -- --cargo --features "sled-backend,lmdb-backend"
 ```
 
@@ -93,7 +93,7 @@ agentvfs --version
 
 ## Pre-built binaries
 
-Download from [GitHub Releases](https://github.com/neul-labs/agentvfs/releases):
+Download from [GitHub Releases](https://github.com/tokenshore/agentvfs/releases):
 
 | Platform | Architecture           | Archive                                       |
 |----------|------------------------|-----------------------------------------------|
@@ -106,7 +106,7 @@ Download from [GitHub Releases](https://github.com/neul-labs/agentvfs/releases):
 Manual extraction:
 
 ```bash
-curl -LO https://github.com/neul-labs/agentvfs/releases/latest/download/avfs-<VERSION>-linux-x86_64.tar.gz
+curl -LO https://github.com/tokenshore/agentvfs/releases/latest/download/avfs-<VERSION>-linux-x86_64.tar.gz
 tar -xzf avfs-<VERSION>-linux-x86_64.tar.gz
 sudo mv avfs /usr/local/bin/
 avfs --version
@@ -122,7 +122,7 @@ avfs --version
 ### Build
 
 ```bash
-git clone https://github.com/neul-labs/agentvfs
+git clone https://github.com/tokenshore/agentvfs
 cd agentvfs
 cargo build --release
 sudo cp target/release/avfs /usr/local/bin/

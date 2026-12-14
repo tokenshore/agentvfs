@@ -31,9 +31,9 @@ dependencies = []
 
 [project.urls]
 Homepage = "https://agentvfs.neullabs.com"
-Repository = "https://github.com/neul-labs/agentvfs"
+Repository = "https://github.com/tokenshore/agentvfs"
 Documentation = "https://docs.neullabs.com/agentvfs"
-"Bug Tracker" = "https://github.com/neul-labs/agentvfs/issues"
+"Bug Tracker" = "https://github.com/tokenshore/agentvfs/issues"
 
 # Only `agentvfs` is registered as a console-script. We deliberately do NOT
 # register `avfs` here: pip would generate a Python shim named `avfs`, and if
