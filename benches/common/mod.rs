@@ -178,8 +178,12 @@ impl FuseTestVault {
             let backend = Arc::new(
                 VaultBackend::open(&db_path_clone, backend_type).expect("failed to open vault"),
             );
-            let fs = FileSystem::new(backend);
-            let vfs_fs = VfsFilesystem::new(fs, false);
+            let vfs_fs = VfsFilesystem::new(
+                backend,
+                agentvfs::mount::MountConfig::default(),
+                Arc::new(agentvfs::mount::KernelCacheTracker::default()),
+            )
+            .expect("sqlite backend");
             let options = vec![MountOption::FSName("bench".to_string())];
             // This blocks until unmount
             let _ = fuser::mount2(vfs_fs, &mountpoint_clone, &options);

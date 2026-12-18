@@ -1,15 +1,25 @@
 //! mount command - mount a vault as a FUSE filesystem.
+//!
+//! Without `--foreground` the command starts a background daemon (a detached copy of itself
+//! running with `--foreground`), waits until the mount is live, records a pidfile and returns.
+//! The daemon exits on its own once the filesystem is unmounted, whether by `avfs unmount`,
+//! `fusermount3 -u`, or a SIGTERM to the daemon (which unmounts first).
 
-use std::path::Path;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use clap::Args;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::commands::Output;
 use crate::error::{Result, VfsError};
+use crate::mount::{MountConfig, SCRATCH_PREFIX};
 use crate::runtime::mount_session::MountSession;
 use crate::runtime::workspace::WorkspaceService;
-use crate::vault::VaultManager;
+use crate::storage::{NodeKind, SqliteBackend};
+use crate::vault::{Config, VaultManager};
 
 #[derive(Args)]
 pub struct MountArgs {
@@ -19,7 +29,7 @@ pub struct MountArgs {
     /// Mount point (directory)
     pub mountpoint: String,
 
-    /// Run in foreground (don't daemonize)
+    /// Run in the foreground instead of starting a background daemon
     #[arg(short, long)]
     pub foreground: bool,
 
@@ -30,6 +40,38 @@ pub struct MountArgs {
     /// Allow other users to access the mount
     #[arg(long)]
     pub allow_other: bool,
+
+    /// Write the daemon's pid here (default: ~/.avfs/run/<mountpoint>.json)
+    #[arg(long)]
+    pub pidfile: Option<PathBuf>,
+
+    /// Keep a version of every file on every save (off by default; use checkpoints)
+    #[arg(long)]
+    pub history: bool,
+
+    /// Let the kernel buffer writes (FUSE writeback cache): faster many-small-writes workloads,
+    /// at the cost of a crash losing more unsaved data
+    #[arg(long)]
+    pub writeback_cache: bool,
+
+    /// Seconds the kernel may cache attributes and names (changes from other processes are
+    /// still invalidated promptly)
+    #[arg(long, default_value_t = 60.0)]
+    pub cache_ttl: f64,
+
+    /// Seconds the kernel may cache failed lookups (0 disables negative caching)
+    #[arg(long, default_value_t = 30.0)]
+    pub negative_ttl: f64,
+
+    /// Path (relative to the vault root) to serve from a per-vault scratch directory on local
+    /// disk instead of the versioned store, e.g. `target` or `node_modules/.cache`. Repeatable.
+    /// Scratch content is isolated per vault, never checkpointed, and deleted with the vault.
+    #[arg(long = "scratch", value_name = "PATH")]
+    pub scratch: Vec<String>,
+
+    /// Internal: this process is the background daemon
+    #[arg(long, hide = true)]
+    pub daemon_child: bool,
 }
 
 #[derive(Serialize)]
@@ -37,10 +79,33 @@ struct MountOutput {
     vault: String,
     mountpoint: String,
     readonly: bool,
+    pid: u32,
+}
+
+/// What a mount's pidfile records.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct MountRecord {
+    pub pid: u32,
+    pub vault: String,
+    pub mountpoint: PathBuf,
+}
+
+/// Default pidfile path for a mount point.
+pub fn default_pidfile(config: &Config, mountpoint: &Path) -> PathBuf {
+    let key: String = mountpoint
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    config.base_dir().join("run").join(format!("{key}.json"))
+}
+
+/// Per-vault scratch root.
+pub fn scratch_root(config: &Config, vault: &str) -> PathBuf {
+    config.base_dir().join("scratch").join(vault)
 }
 
 pub fn run(args: MountArgs, output: &Output) -> Result<()> {
-    // Verify mountpoint exists and is a directory
     let mountpoint = Path::new(&args.mountpoint);
     if !mountpoint.exists() {
         return Err(VfsError::NotFound(mountpoint.to_path_buf()));
@@ -48,56 +113,220 @@ pub fn run(args: MountArgs, output: &Output) -> Result<()> {
     if !mountpoint.is_dir() {
         return Err(VfsError::NotADirectory(mountpoint.to_path_buf()));
     }
+    let mountpoint = mountpoint.canonicalize()?;
+    let config = Config::new()?;
+    let pidfile = args
+        .pidfile
+        .clone()
+        .unwrap_or_else(|| default_pidfile(&config, &mountpoint));
+
+    if !args.foreground && !args.daemon_child {
+        return spawn_daemon(&args, &mountpoint, &pidfile, output);
+    }
 
     let manager = VaultManager::new()?;
     let _ = manager.open(&args.vault)?;
     let backend = WorkspaceService::new()?.open(&args.vault)?;
+    let Some(db) = backend.as_sqlite() else {
+        return Err(VfsError::Unsupported(
+            "FUSE mounts require the SQLite backend".to_string(),
+        ));
+    };
+    ensure_scratch_links(db, &args.scratch)?;
 
+    let mount_config = MountConfig {
+        readonly: args.readonly,
+        attr_ttl: Duration::from_secs_f64(args.cache_ttl.max(0.0)),
+        entry_ttl: Duration::from_secs_f64(args.cache_ttl.max(0.0)),
+        negative_ttl: Duration::from_secs_f64(args.negative_ttl.max(0.0)),
+        history: args.history,
+        writeback_cache: args.writeback_cache,
+        spill_dir: config.base_dir().join("spill"),
+        scratch_root: Some(scratch_root(&config, &args.vault)),
+    };
+
+    let record = MountRecord {
+        pid: std::process::id(),
+        vault: args.vault.clone(),
+        mountpoint: mountpoint.clone(),
+    };
+    let daemon = args.daemon_child;
+    let json = output.is_json();
+    let vault = args.vault.clone();
+    let mp_display = mountpoint.display().to_string();
+    let pidfile_for_ready = pidfile.clone();
+
+    let result = MountSession::mount_foreground(
+        &args.vault,
+        backend.clone(),
+        &mountpoint,
+        mount_config,
+        args.allow_other,
+        move || {
+            if let Some(parent) = pidfile_for_ready.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(s) = serde_json::to_string(&record) {
+                let _ = std::fs::write(&pidfile_for_ready, s);
+            }
+            if daemon {
+                // Tell the parent we are live, then detach from its pipe.
+                let mut out = std::io::stdout();
+                let _ = writeln!(out, "ready {}", std::process::id());
+                let _ = out.flush();
+                redirect_stdout_to_null();
+            } else if !json {
+                println!("Mounted {vault} at {mp_display} (foreground; Ctrl+C to unmount)");
+            }
+        },
+    );
+    let _ = std::fs::remove_file(&pidfile);
+    result
+}
+
+/// Start `avfs mount --daemon-child` detached, wait until it reports the mount is live.
+fn spawn_daemon(
+    args: &MountArgs,
+    mountpoint: &Path,
+    pidfile: &Path,
+    output: &Output,
+) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let config = Config::new()?;
+    let log_dir = config.base_dir().join("logs");
+    std::fs::create_dir_all(&log_dir)?;
+    let log_path = log_dir.join(format!("mount-{}.log", args.vault));
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)?;
+
+    let mut cmd = Command::new(exe);
+    cmd.arg("mount")
+        .arg(&args.vault)
+        .arg(mountpoint)
+        .arg("--daemon-child")
+        .arg("--pidfile")
+        .arg(pidfile)
+        .arg("--cache-ttl")
+        .arg(args.cache_ttl.to_string())
+        .arg("--negative-ttl")
+        .arg(args.negative_ttl.to_string());
+    if args.readonly {
+        cmd.arg("--readonly");
+    }
+    if args.allow_other {
+        cmd.arg("--allow-other");
+    }
+    if args.history {
+        cmd.arg("--history");
+    }
+    if args.writeback_cache {
+        cmd.arg("--writeback-cache");
+    }
+    for s in &args.scratch {
+        cmd.arg("--scratch").arg(s);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(log));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid is async-signal-safe; detaches the daemon from our terminal.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    let mut child = cmd.spawn()?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut line = String::new();
+    let _ = BufReader::new(stdout).read_line(&mut line);
+    if !line.starts_with("ready") {
+        let status = child.wait()?;
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let tail: Vec<&str> = log.lines().rev().take(5).collect();
+        let tail: Vec<&str> = tail.into_iter().rev().collect();
+        return Err(VfsError::Internal(format!(
+            "mount daemon failed ({status}): {}",
+            tail.join("; ")
+        )));
+    }
+    let pid = child.id();
     if output.is_json() {
         output.print_json(&MountOutput {
             vault: args.vault.clone(),
-            mountpoint: args.mountpoint.clone(),
+            mountpoint: mountpoint.display().to_string(),
             readonly: args.readonly,
+            pid,
         });
-    }
-
-    if args.foreground {
-        if !output.is_json() {
-            println!(
-                "Mounting {} at {} (foreground mode)",
-                args.vault, args.mountpoint
-            );
-            println!("Press Ctrl+C to unmount");
-        }
-
-        MountSession::mount_foreground(
-            &args.vault,
-            backend,
-            mountpoint,
-            args.readonly,
-            args.allow_other,
-        )?;
     } else {
-        if !output.is_json() {
-            println!("Mounted {} at {}", args.vault, args.mountpoint);
-            println!(
-                "Use 'vfs unmount {}' or 'fusermount -u {}' to unmount",
-                args.mountpoint, args.mountpoint
-            );
-        }
-
-        let session = MountSession::spawn(
-            &args.vault,
-            backend,
-            mountpoint.to_path_buf(),
-            args.readonly,
-            args.allow_other,
-            false,
-        )?;
-        let _ = session.mountpoint().to_path_buf();
-
-        std::thread::park();
+        println!(
+            "Mounted {} at {} (pid {pid}); unmount with 'avfs unmount {}'",
+            args.vault,
+            mountpoint.display(),
+            mountpoint.display()
+        );
     }
+    Ok(())
+}
 
+fn redirect_stdout_to_null() {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        if let Ok(null) = std::fs::OpenOptions::new().write(true).open("/dev/null") {
+            // SAFETY: dup2 onto stdout with a valid descriptor.
+            unsafe { libc::dup2(null.as_raw_fd(), libc::STDOUT_FILENO) };
+        }
+    }
+}
+
+/// Make each `--scratch` path a scratch symlink in the vault (creating it if missing).
+fn ensure_scratch_links(db: &SqliteBackend, paths: &[String]) -> Result<()> {
+    for raw in paths {
+        let rel = raw.trim_matches('/');
+        if rel.is_empty()
+            || rel
+                .split('/')
+                .any(|c| c == ".." || c == "." || c.is_empty())
+        {
+            return Err(VfsError::InvalidInput(format!("bad --scratch path: {raw}")));
+        }
+        let target = format!("{SCRATCH_PREFIX}{rel}");
+        let mut parent = 1i64;
+        let comps: Vec<&str> = rel.split('/').collect();
+        for dir in &comps[..comps.len() - 1] {
+            parent = match db.lookup(parent, dir)? {
+                Some(e) if e.is_dir() => e.id,
+                Some(_) => {
+                    return Err(VfsError::NotADirectory(PathBuf::from(dir.to_string())));
+                }
+                None => {
+                    db.create_node(parent, dir, NodeKind::Dir, 0o755, None, None)?
+                        .id
+                }
+            };
+        }
+        let name = comps[comps.len() - 1];
+        match db.lookup(parent, name)? {
+            Some(e) if e.is_symlink() && e.link_target.as_deref() == Some(target.as_str()) => {}
+            Some(e) if e.is_symlink() => {
+                db.remove_node(parent, name, false)?;
+                db.create_node(parent, name, NodeKind::Symlink(target), 0o777, None, None)?;
+            }
+            Some(_) => {
+                return Err(VfsError::AlreadyExists(PathBuf::from(format!(
+                    "/{rel} exists in the vault; remove it (avfs rm -r) before using it as scratch"
+                ))));
+            }
+            None => {
+                db.create_node(parent, name, NodeKind::Symlink(target), 0o777, None, None)?;
+            }
+        }
+    }
     Ok(())
 }

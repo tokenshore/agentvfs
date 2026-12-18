@@ -1,14 +1,21 @@
-//! Library-level mount session for proxy execution.
+//! Library-level mount sessions.
+//!
+//! A mount runs the FUSE session loop plus a small watcher thread. The watcher notices when
+//! another process changes the vault (a checkpoint restore, `avfs write`) through SQLite's
+//! `data_version` and tells the kernel to drop what it cached for this mount, so long attribute
+//! and entry cache timeouts stay safe.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
 
-use fuser::{BackgroundSession, MountOption};
+use fuser::{BackgroundSession, MountOption, Notifier, Session};
 
 use crate::error::{Result, VfsError};
-use crate::fs::FileSystem;
-use crate::mount::VfsFilesystem;
+use crate::mount::{KernelCacheTracker, MountConfig, VfsFilesystem};
 use crate::storage::VaultBackend;
 
 /// Lifecycle state of a mount session.
@@ -30,14 +37,17 @@ impl MountState {
     }
 }
 
+/// A mount running in a background thread of this process.
 pub struct MountSession {
     mountpoint: PathBuf,
     session: Option<BackgroundSession>,
+    watcher: Option<Watcher>,
     owned_mountpoint: bool,
     state: MountState,
 }
 
 impl MountSession {
+    /// Mount in a background thread with default tunables.
     pub fn spawn(
         workspace_name: &str,
         backend: Arc<VaultBackend>,
@@ -46,41 +56,101 @@ impl MountSession {
         allow_other: bool,
         create_mountpoint: bool,
     ) -> Result<Self> {
+        let config = MountConfig {
+            readonly,
+            spill_dir: default_spill_dir(),
+            scratch_root: dirs::home_dir()
+                .map(|h| h.join(".avfs").join("scratch").join(workspace_name)),
+            ..MountConfig::default()
+        };
+        Self::spawn_with(
+            workspace_name,
+            backend,
+            mountpoint,
+            config,
+            allow_other,
+            create_mountpoint,
+        )
+    }
+
+    /// Mount in a background thread.
+    pub fn spawn_with(
+        workspace_name: &str,
+        backend: Arc<VaultBackend>,
+        mountpoint: PathBuf,
+        config: MountConfig,
+        allow_other: bool,
+        create_mountpoint: bool,
+    ) -> Result<Self> {
         prepare_mountpoint(&mountpoint, create_mountpoint)?;
-
-        let fs = FileSystem::new(backend);
-        let vfs_fs = VfsFilesystem::new(fs, readonly);
-        let options = mount_options(workspace_name, readonly, allow_other);
-
-        let session = fuser::spawn_mount2(vfs_fs, &mountpoint, &options)
+        let tracker = Arc::new(KernelCacheTracker::default());
+        let options = mount_options(workspace_name, config.readonly, allow_other);
+        let vfs = VfsFilesystem::new(backend.clone(), config, tracker.clone())?;
+        let session = Session::new(vfs, &mountpoint, &options)
             .map_err(|e| VfsError::Internal(format!("mount failed: {}", e)))?;
-
-        let state = MountState::Mounted;
+        let watcher = Watcher::start(backend, tracker, session.notifier());
+        let session = session
+            .spawn()
+            .map_err(|e| VfsError::Internal(format!("mount failed: {}", e)))?;
 
         Ok(Self {
             mountpoint,
             session: Some(session),
+            watcher: Some(watcher),
             owned_mountpoint: create_mountpoint,
-            state,
+            state: MountState::Mounted,
         })
     }
 
+    /// Mount and serve requests on this thread until the filesystem is unmounted (by
+    /// `fusermount -u`, `avfs unmount`, or SIGINT/SIGTERM/SIGHUP, which unmount it). Pending
+    /// writes are saved before returning. `on_ready` runs once the mount is live.
     pub fn mount_foreground(
         workspace_name: &str,
         backend: Arc<VaultBackend>,
         mountpoint: &Path,
-        readonly: bool,
+        config: MountConfig,
         allow_other: bool,
+        on_ready: impl FnOnce(),
     ) -> Result<()> {
         prepare_mountpoint(mountpoint, false)?;
+        // Block the termination signals before any thread starts, so only the signal thread
+        // below receives them.
+        #[cfg(unix)]
+        let sigset = block_termination_signals();
 
-        let fs = FileSystem::new(backend);
-        let vfs_fs = VfsFilesystem::new(fs, readonly);
-        let options = mount_options(workspace_name, readonly, allow_other);
-
-        fuser::mount2(vfs_fs, mountpoint, &options)
+        let tracker = Arc::new(KernelCacheTracker::default());
+        let options = mount_options(workspace_name, config.readonly, allow_other);
+        let vfs = VfsFilesystem::new(backend.clone(), config, tracker.clone())?;
+        let mut session = Session::new(vfs, mountpoint, &options)
             .map_err(|e| VfsError::Internal(format!("mount failed: {}", e)))?;
-        Ok(())
+        let watcher = Watcher::start(backend, tracker, session.notifier());
+
+        #[cfg(unix)]
+        {
+            let mut unmounter = session.unmount_callable();
+            let mp = mountpoint.to_path_buf();
+            std::thread::spawn(move || {
+                let mut sig: libc::c_int = 0;
+                // SAFETY: sigset was initialised by block_termination_signals.
+                unsafe { libc::sigwait(&sigset, &mut sig) };
+                // Dropping the mount runs fusermount -u; fall back to a lazy unmount if files
+                // are still open, so the session loop ends either way.
+                let _ = unmounter.unmount();
+                if crate::mount::util::is_mountpoint(&mp) {
+                    let _ = crate::mount::util::unmount_path(&mp, true);
+                }
+            });
+        }
+
+        on_ready();
+        let result = session
+            .run()
+            .map_err(|e| VfsError::Internal(format!("fuse session failed: {}", e)));
+        watcher.stop();
+        // Dropping the session calls destroy(), which saves pending writes.
+        drop(session);
+        result
     }
 
     pub fn mountpoint(&self) -> &Path {
@@ -100,8 +170,12 @@ impl MountSession {
 
         self.state = MountState::Unmounting;
 
+        if let Some(watcher) = self.watcher.take() {
+            watcher.stop();
+        }
         if let Some(session) = self.session.take() {
-            drop(session);
+            // Unmounts, then waits for the session thread, which saves pending writes.
+            session.join();
         }
 
         if self.owned_mountpoint {
@@ -126,8 +200,91 @@ impl Drop for MountSession {
     }
 }
 
+/// Polls the vault for changes made by other processes and invalidates kernel caches.
+struct Watcher {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Watcher {
+    fn start(
+        backend: Arc<VaultBackend>,
+        tracker: Arc<KernelCacheTracker>,
+        notifier: Notifier,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let thread = std::thread::spawn(move || {
+            let Some(db) = backend.as_sqlite() else {
+                return;
+            };
+            let mut last = db.data_version().ok();
+            while !stop_flag.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(250));
+                let now = db.data_version().ok();
+                if now == last {
+                    continue;
+                }
+                last = now;
+                tracker.external_epoch.fetch_add(1, Ordering::Relaxed);
+                let names: Vec<_> = tracker.names.lock().unwrap().drain().collect();
+                for (parent, name) in names {
+                    let _ = notifier.inval_entry(parent, &name);
+                }
+                let inodes: Vec<_> = tracker.inodes.lock().unwrap().iter().copied().collect();
+                for ino in inodes {
+                    let _ = notifier.inval_inode(ino, 0, 0);
+                }
+            }
+        });
+        Self {
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn stop(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn block_termination_signals() -> libc::sigset_t {
+    // SAFETY: plain libc signal-mask calls on a zeroed, initialised sigset.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGHUP);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
+    }
+}
+
+/// Where spill files go by default: `$AVFS_SPILL_DIR`, else `~/.avfs/spill` (local disk, not a
+/// RAM-backed `/tmp`).
+pub fn default_spill_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("AVFS_SPILL_DIR") {
+        return PathBuf::from(dir);
+    }
+    dirs::home_dir()
+        .map(|h| h.join(".avfs").join("spill"))
+        .unwrap_or_else(std::env::temp_dir)
+}
+
 fn mount_options(workspace_name: &str, readonly: bool, allow_other: bool) -> Vec<MountOption> {
-    let mut options = vec![MountOption::FSName(format!("vfs:{}", workspace_name))];
+    let mut options = vec![
+        MountOption::FSName(format!("avfs:{}", workspace_name)),
+        MountOption::Subtype("avfs".to_string()),
+        // The kernel enforces file modes and ownership.
+        MountOption::DefaultPermissions,
+        // atime is not tracked on reads.
+        MountOption::NoAtime,
+    ];
 
     if readonly {
         options.push(MountOption::RO);

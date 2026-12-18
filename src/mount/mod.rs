@@ -7,4 +7,4 @@ mod attr;
 mod filesystem;
 pub mod util;
 
-pub use filesystem::VfsFilesystem;
+pub use filesystem::{KernelCacheTracker, MountConfig, VfsFilesystem, SCRATCH_PREFIX};

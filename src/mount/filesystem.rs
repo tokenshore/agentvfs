@@ -1,693 +1,720 @@
-//! FUSE filesystem implementation for vfs.
+//! FUSE filesystem implementation.
+//!
+//! The mount is inode-based: FUSE node ids are vault entry ids (see
+//! [`crate::storage::SqliteBackend`]'s POSIX operations), so renames, hard links and open-but-
+//! unlinked files need no path bookkeeping.
+//!
+//! Data path:
+//! - **Reads** are ranged: each `read` fetches only the requested range of the content blob with
+//!   SQLite incremental blob I/O, and the kernel page cache is kept across opens
+//!   (`FOPEN_KEEP_CACHE`) while the content is unchanged.
+//! - **Writes** go to a per-inode *spill file*: an unnamed temporary file on local disk, created
+//!   on the first write (filled with the current content) and shared by every handle of the
+//!   inode, so all readers and writers see one coherent file and its real size. On
+//!   `flush`/`fsync`/last `release` the spill is hashed and stored as a blob, streaming in fixed
+//!   chunks, so memory stays bounded whatever the file size. Shared writable `mmap` works through
+//!   the kernel page cache, which writes dirty pages back through `write`.
 
-use std::collections::HashMap;
-use std::ffi::OsStr;
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::{Seek, SeekFrom};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use fuser::{
-    Filesystem, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen,
-    ReplyStatfs, ReplyWrite, Request,
+    consts, FileAttr, Filesystem, KernelConfig, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
+    ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request,
+    TimeOrNow,
 };
 
 use crate::error::VfsError;
-use crate::fs::FileSystem;
+use crate::fs::FileEntry;
+use crate::storage::{AttrChange, NodeKind, SqliteBackend, VaultBackend};
 
-use super::attr::{entry_to_attr, root_attr, BLOCK_SIZE, TTL};
+use super::attr::{entry_to_attr, negative_attr, system_time_to_ns, BLOCK_SIZE};
 
-/// Root inode number (FUSE convention).
-const ROOT_INODE: u64 = 1;
+/// Maximum file name length.
+const NAME_MAX: usize = 255;
+/// Chunk size for copying content into a spill file.
+const COPY_CHUNK: usize = 1 << 20;
 
-/// State of an open file handle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
-enum OpenFileState {
-    Open,
-    Dirty,
-    Persisting,
-    Flushed,
-    Closed,
+/// Tunables for a mount.
+#[derive(Debug, Clone)]
+pub struct MountConfig {
+    /// Mount read-only.
+    pub readonly: bool,
+    /// How long the kernel may cache attributes.
+    pub attr_ttl: Duration,
+    /// How long the kernel may cache name lookups.
+    pub entry_ttl: Duration,
+    /// How long the kernel may cache failed lookups (0 disables negative caching).
+    pub negative_ttl: Duration,
+    /// Record a file version for every write (off by default: checkpoints are the rollback
+    /// mechanism inside a mount, and per-write history keeps every build output alive).
+    pub history: bool,
+    /// Let the kernel buffer writes (FUSE writeback cache).
+    pub writeback_cache: bool,
+    /// Where spill files for files being written are created.
+    pub spill_dir: PathBuf,
+    /// Root of this vault's scratch directories (resolves `avfs-scratch:` symlinks).
+    pub scratch_root: Option<PathBuf>,
 }
 
-/// Information about an open file.
-struct OpenFile {
-    /// Path to the file (for operations that need it).
-    path: String,
-    /// Whether opened for writing.
+/// Symlink target prefix that marks a per-vault scratch directory: a symlink whose target is
+/// `avfs-scratch:target` reads back as `<scratch_root>/target`, a real directory on local disk
+/// that is not versioned and belongs to the mounted vault only.
+pub const SCRATCH_PREFIX: &str = "avfs-scratch:";
+
+impl Default for MountConfig {
+    fn default() -> Self {
+        Self {
+            readonly: false,
+            attr_ttl: Duration::from_secs(60),
+            entry_ttl: Duration::from_secs(60),
+            negative_ttl: Duration::from_secs(30),
+            history: false,
+            writeback_cache: false,
+            spill_dir: std::env::temp_dir(),
+            scratch_root: None,
+        }
+    }
+}
+
+/// What the kernel may have cached, so that changes made to the vault by another process (a
+/// checkpoint restore, `avfs write`) can be invalidated. Shared with the watcher thread.
+#[derive(Default)]
+pub struct KernelCacheTracker {
+    /// Inodes handed to the kernel.
+    pub inodes: Mutex<HashSet<u64>>,
+    /// Names looked up (positively or negatively).
+    pub names: Mutex<HashSet<(u64, OsString)>>,
+    /// Bumped by the watcher on every external change.
+    pub external_epoch: AtomicU64,
+}
+
+/// Unsaved content of a file being written.
+struct Spill {
+    file: File,
+    size: u64,
+    dirty: bool,
+    /// mtime set explicitly (utimens) since the last write.
+    mtime_override: Option<i64>,
+    /// Time of the last write or truncate.
+    last_write: i64,
+}
+
+/// State of an inode with open handles.
+struct OpenInode {
+    opens: u32,
+    /// Stored content (pinned in the backend while open), for reads without a spill.
+    hash: Option<[u8; 32]>,
+    /// Last known entry, so an open but unlinked file still has attributes.
+    entry: FileEntry,
+    spill: Option<Spill>,
+}
+
+struct Handle {
+    ino: u64,
     write: bool,
-    /// Buffered file content for write handles.
-    buffer: Option<Vec<u8>>,
-    /// Current state of the open file handle.
-    state: OpenFileState,
 }
 
-/// VFS FUSE filesystem implementation.
+/// The vault as a FUSE filesystem.
 pub struct VfsFilesystem {
-    /// The underlying VFS filesystem.
-    fs: FileSystem,
-    /// Cache of inode to path mappings.
-    inode_to_path: Mutex<HashMap<u64, String>>,
-    /// Next file handle to assign.
-    next_fh: Mutex<u64>,
-    /// Open file handles.
-    open_files: Mutex<HashMap<u64, OpenFile>>,
-    /// Whether mounted read-only.
-    readonly: bool,
+    backend: Arc<VaultBackend>,
+    config: MountConfig,
+    uid: u32,
+    gid: u32,
+    handles: HashMap<u64, Handle>,
+    inodes: HashMap<u64, OpenInode>,
+    dirs: HashMap<u64, Vec<FileEntry>>,
+    next_fh: u64,
+    /// Content hash the kernel page cache holds for an inode (decides `FOPEN_KEEP_CACHE`).
+    cached_hash: HashMap<u64, [u8; 32]>,
+    tracker: Arc<KernelCacheTracker>,
+    seen_epoch: u64,
+}
+
+fn errno(e: &VfsError) -> i32 {
+    match e {
+        VfsError::NotFound(_) => libc::ENOENT,
+        VfsError::AlreadyExists(_) => libc::EEXIST,
+        VfsError::NotADirectory(_) => libc::ENOTDIR,
+        VfsError::NotAFile(_) => libc::EISDIR,
+        VfsError::NotEmpty(_) => libc::ENOTEMPTY,
+        VfsError::InvalidPath(_) | VfsError::InvalidInput(_) => libc::EINVAL,
+        VfsError::QuotaExceeded(_) => libc::ENOSPC,
+        VfsError::PermissionDenied(_) => libc::EPERM,
+        VfsError::Unsupported(_) => libc::EOPNOTSUPP,
+        VfsError::Io(e) => e.raw_os_error().unwrap_or(libc::EIO),
+        _ => libc::EIO,
+    }
+}
+
+fn time_or_now_ns(t: TimeOrNow) -> i64 {
+    match t {
+        TimeOrNow::SpecificTime(t) => system_time_to_ns(t),
+        TimeOrNow::Now => system_time_to_ns(SystemTime::now()),
+    }
+}
+
+fn now_ns() -> i64 {
+    system_time_to_ns(SystemTime::now())
+}
+
+fn ns_to_system_time(ns: i64) -> SystemTime {
+    if ns >= 0 {
+        SystemTime::UNIX_EPOCH + Duration::from_nanos(ns as u64)
+    } else {
+        SystemTime::UNIX_EPOCH - Duration::from_nanos(ns.unsigned_abs())
+    }
+}
+
+macro_rules! tryr {
+    ($reply:expr, $e:expr) => {
+        match $e {
+            Ok(v) => v,
+            Err(e) => {
+                $reply.error(errno(&e));
+                return;
+            }
+        }
+    };
+}
+
+macro_rules! name_or_reply {
+    ($reply:expr, $name:expr) => {{
+        if $name.len() > NAME_MAX {
+            $reply.error(libc::ENAMETOOLONG);
+            return;
+        }
+        match $name.to_str() {
+            Some(n) => n,
+            None => {
+                $reply.error(libc::EINVAL);
+                return;
+            }
+        }
+    }};
 }
 
 impl VfsFilesystem {
-    /// Create a new VFS FUSE filesystem.
-    pub fn new(fs: FileSystem, readonly: bool) -> Self {
-        let mut inode_to_path = HashMap::new();
-        // Root is always inode 1 and path "/"
-        inode_to_path.insert(ROOT_INODE, "/".to_string());
+    /// Create the filesystem. Mounting requires the SQLite backend.
+    pub fn new(
+        backend: Arc<VaultBackend>,
+        config: MountConfig,
+        tracker: Arc<KernelCacheTracker>,
+    ) -> Result<Self, VfsError> {
+        let Some(db) = backend.as_sqlite() else {
+            return Err(VfsError::Unsupported(
+                "FUSE mounts require the SQLite backend".to_string(),
+            ));
+        };
+        db.set_private_writes(true);
+        std::fs::create_dir_all(&config.spill_dir)?;
+        let seen_epoch = tracker.external_epoch.load(Ordering::Relaxed);
+        Ok(Self {
+            backend,
+            config,
+            uid: unsafe { libc::getuid() },
+            gid: unsafe { libc::getgid() },
+            handles: HashMap::new(),
+            inodes: HashMap::new(),
+            dirs: HashMap::new(),
+            next_fh: 1,
+            cached_hash: HashMap::new(),
+            tracker,
+            seen_epoch,
+        })
+    }
 
-        Self {
-            fs,
-            inode_to_path: Mutex::new(inode_to_path),
-            next_fh: Mutex::new(1),
-            open_files: Mutex::new(HashMap::new()),
-            readonly,
+    fn db(&self) -> &SqliteBackend {
+        self.backend
+            .as_sqlite()
+            .expect("checked in VfsFilesystem::new")
+    }
+
+    /// Forget page-cache assumptions after another process changed the vault.
+    fn check_external_change(&mut self) {
+        let epoch = self.tracker.external_epoch.load(Ordering::Relaxed);
+        if epoch != self.seen_epoch {
+            self.seen_epoch = epoch;
+            self.cached_hash.clear();
         }
     }
 
-    /// Get path for an inode, or None if not cached.
-    fn get_path(&self, ino: u64) -> Option<String> {
-        self.inode_to_path.lock().unwrap().get(&ino).cloned()
+    fn owner(&self, req: &Request) -> (Option<u32>, Option<u32>) {
+        let uid = (req.uid() != self.uid).then_some(req.uid());
+        let gid = (req.gid() != self.gid).then_some(req.gid());
+        (uid, gid)
     }
 
-    /// Cache a path for an inode.
-    fn cache_path(&self, ino: u64, path: String) {
-        self.inode_to_path.lock().unwrap().insert(ino, path);
+    fn track_inode(&self, ino: u64) {
+        self.tracker.inodes.lock().unwrap().insert(ino);
     }
 
-    /// Remove a cached path.
-    fn uncache_path(&self, ino: u64) {
-        self.inode_to_path.lock().unwrap().remove(&ino);
+    fn track_name(&self, parent: u64, name: &OsStr) {
+        self.tracker
+            .names
+            .lock()
+            .unwrap()
+            .insert((parent, name.to_os_string()));
     }
 
-    /// Get the next file handle.
-    fn next_file_handle(&self) -> u64 {
-        let mut next = self.next_fh.lock().unwrap();
-        let fh = *next;
-        *next += 1;
+    /// Current entry for an inode, falling back to the last known one for open files.
+    fn entry(&self, ino: u64) -> Result<FileEntry, VfsError> {
+        self.entry_live(ino).map(|(e, _)| e)
+    }
+
+    /// Like [`entry`](Self::entry), also telling whether the inode still has a name.
+    fn entry_live(&self, ino: u64) -> Result<(FileEntry, bool), VfsError> {
+        match self.db().entry(ino as i64)? {
+            Some(e) => Ok((e, true)),
+            None => self
+                .inodes
+                .get(&ino)
+                .map(|st| (st.entry.clone(), false))
+                .ok_or_else(|| VfsError::NotFound(PathBuf::from(format!("inode {ino}")))),
+        }
+    }
+
+    /// Attributes of a live entry, reflecting unsaved writes.
+    fn attr_of(&self, entry: &FileEntry) -> Result<FileAttr, VfsError> {
+        self.attr_of_live(entry, true)
+    }
+
+    fn attr_of_live(&self, entry: &FileEntry, live: bool) -> Result<FileAttr, VfsError> {
+        let ino = entry.inode() as u64;
+        let nlink = if live { self.db().nlink(entry)? } else { 0 };
+        let (size, mtime) = match self.inodes.get(&ino).and_then(|st| st.spill.as_ref()) {
+            Some(spill) => (
+                Some(spill.size),
+                spill
+                    .dirty
+                    .then(|| ns_to_system_time(spill.mtime_override.unwrap_or(spill.last_write))),
+            ),
+            None => (None, None),
+        };
+        Ok(entry_to_attr(entry, nlink, self.uid, self.gid, size, mtime))
+    }
+
+    fn reply_entry(&self, reply: ReplyEntry, entry: &FileEntry) {
+        match self.attr_of(entry) {
+            Ok(attr) => {
+                self.track_inode(attr.ino);
+                reply.entry(&self.config.entry_ttl, &attr, 0)
+            }
+            Err(e) => reply.error(errno(&e)),
+        }
+    }
+
+    fn alloc_fh(&mut self) -> u64 {
+        let fh = self.next_fh;
+        self.next_fh += 1;
         fh
     }
 
-    /// Convert VfsError to libc errno.
-    fn error_to_errno(e: &VfsError) -> i32 {
-        match e {
-            VfsError::NotFound(_) => libc::ENOENT,
-            VfsError::AlreadyExists(_) => libc::EEXIST,
-            VfsError::NotADirectory(_) => libc::ENOTDIR,
-            VfsError::NotAFile(_) => libc::EISDIR,
-            VfsError::NotEmpty(_) => libc::ENOTEMPTY,
-            VfsError::InvalidPath(_) => libc::EINVAL,
-            VfsError::InvalidInput(_) => libc::EINVAL,
-            VfsError::QuotaExceeded(_) => libc::ENOSPC,
-            VfsError::Io(_) => libc::EIO,
-            _ => libc::EIO,
+    /// Register an open of `entry`, pinning its content.
+    fn open_inode(&mut self, entry: &FileEntry) {
+        let ino = entry.inode() as u64;
+        if let Some(st) = self.inodes.get_mut(&ino) {
+            st.opens += 1;
+            return;
         }
+        if let Some(h) = &entry.content_hash {
+            self.db().pin_blob(h);
+        }
+        self.inodes.insert(
+            ino,
+            OpenInode {
+                opens: 1,
+                hash: entry.content_hash,
+                entry: entry.clone(),
+                spill: None,
+            },
+        );
     }
 
-    /// Build a child path from parent path and name.
-    fn child_path(parent: &str, name: &str) -> String {
-        if parent == "/" {
-            format!("/{}", name)
-        } else {
-            format!("{}/{}", parent, name)
+    /// Make sure inode `ino` (which must be open) has a spill file. With `truncate`, the spill
+    /// starts empty instead of holding the current content.
+    fn ensure_spill(&mut self, ino: u64, truncate: bool) -> Result<(), VfsError> {
+        let spill_dir = self.config.spill_dir.clone();
+        let (hash, size) = {
+            let st = self
+                .inodes
+                .get(&ino)
+                .ok_or_else(|| VfsError::Internal(format!("inode {ino} not open")))?;
+            if st.spill.is_some() {
+                if truncate {
+                    let st = self.inodes.get_mut(&ino).unwrap();
+                    let spill = st.spill.as_mut().unwrap();
+                    spill.file.set_len(0)?;
+                    spill.size = 0;
+                    spill.dirty = true;
+                    spill.last_write = now_ns();
+                    spill.mtime_override = None;
+                }
+                return Ok(());
+            }
+            (st.hash, st.entry.size)
+        };
+        let file = tempfile::tempfile_in(&spill_dir)?;
+        let mut copied = 0u64;
+        if !truncate {
+            if let Some(hash) = hash {
+                let mut buf = vec![0u8; COPY_CHUNK.min(size as usize).max(1)];
+                while copied < size {
+                    let n = self.db().read_blob_at(&hash, copied, &mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    file.write_all_at(&buf[..n], copied)?;
+                    copied += n as u64;
+                }
+            }
         }
+        let st = self.inodes.get_mut(&ino).unwrap();
+        st.spill = Some(Spill {
+            file,
+            size: copied,
+            dirty: truncate,
+            mtime_override: None,
+            last_write: now_ns(),
+        });
+        Ok(())
     }
 
-    fn apply_write(buffer: &mut Vec<u8>, offset: usize, data: &[u8]) {
-        if offset + data.len() > buffer.len() {
-            buffer.resize(offset + data.len(), 0);
-        }
-        buffer[offset..offset + data.len()].copy_from_slice(data);
-    }
-
-    fn persist_open_file(&self, fh: u64) -> Result<(), VfsError> {
-        let mut open_files = self.open_files.lock().unwrap();
-        let Some(open_file) = open_files.get_mut(&fh) else {
+    /// Save inode `ino`'s spill to the vault if it has unsaved writes.
+    fn persist(&mut self, ino: u64) -> Result<(), VfsError> {
+        let history = self.config.history;
+        let Some(st) = self.inodes.get_mut(&ino) else {
             return Ok(());
         };
-
-        if !open_file.write || open_file.state != OpenFileState::Dirty {
+        let Some(spill) = st.spill.as_mut() else {
+            return Ok(());
+        };
+        if !spill.dirty {
             return Ok(());
         }
-
-        open_file.state = OpenFileState::Persisting;
-        let buffer = open_file.buffer.clone().unwrap_or_default();
-        let path = open_file.path.clone();
-
-        // Drop the lock before the potentially-slow storage write to avoid
-        // blocking other FUSE callbacks. The state is now Persisting so any
-        // concurrent flush/release will see that and skip.
-        drop(open_files);
-
-        self.fs.write_file(&path, &buffer)?;
-
-        let mut open_files = self.open_files.lock().unwrap();
-        if let Some(open_file) = open_files.get_mut(&fh) {
-            if open_file.state == OpenFileState::Persisting {
-                open_file.state = OpenFileState::Flushed;
-            }
-            // If state is Dirty again, another write raced in; it will be
-            // handled by the next flush/release.
+        let size = spill.size;
+        let mtime = spill.mtime_override.unwrap_or(spill.last_write);
+        spill.file.seek(SeekFrom::Start(0))?;
+        let db = self.backend.as_sqlite().expect("checked in new");
+        let hash = db.store_blob(&mut spill.file, size, None)?;
+        match db.set_content(ino as i64, &hash, size, mtime, history) {
+            Ok(()) => {}
+            // Unlinked while open: the content goes away with the last handle.
+            Err(VfsError::NotFound(_)) => {}
+            Err(e) => return Err(e),
         }
-
+        spill.dirty = false;
+        db.pin_blob(&hash);
+        if let Some(old) = st.hash.replace(hash) {
+            db.unpin_blob(&old)?;
+        }
+        st.entry.size = size;
+        st.entry.content_hash = Some(hash);
+        // The kernel's page cache already holds exactly what was written.
+        self.cached_hash.insert(ino, hash);
         Ok(())
+    }
+
+    /// Drop one open of `ino`, saving and releasing its state on the last one.
+    fn close_inode(&mut self, ino: u64) -> Result<(), VfsError> {
+        let result = self.persist(ino);
+        let last = match self.inodes.get_mut(&ino) {
+            Some(st) => {
+                st.opens = st.opens.saturating_sub(1);
+                st.opens == 0
+            }
+            None => false,
+        };
+        if last {
+            if let Some(st) = self.inodes.remove(&ino) {
+                if let Some(h) = st.hash {
+                    self.db().unpin_blob(&h)?;
+                }
+            }
+        }
+        result
+    }
+
+    fn open_flags_for(&self, ino: u64, hash: Option<[u8; 32]>) -> u32 {
+        match (self.cached_hash.get(&ino), hash) {
+            (Some(cached), Some(current)) if *cached == current => consts::FOPEN_KEEP_CACHE,
+            _ => 0,
+        }
+    }
+
+    /// Save every file with unsaved writes (on unmount).
+    pub fn persist_all(&mut self) {
+        let inos: Vec<u64> = self.inodes.keys().copied().collect();
+        for ino in inos {
+            if let Err(e) = self.persist(ino) {
+                eprintln!("avfs: failed to save inode {ino} on unmount: {e}");
+            }
+        }
     }
 }
 
 impl Filesystem for VfsFilesystem {
-    /// Look up a directory entry by name.
+    fn init(&mut self, _req: &Request<'_>, config: &mut KernelConfig) -> Result<(), libc::c_int> {
+        let mut wanted = consts::FUSE_DO_READDIRPLUS
+            | consts::FUSE_READDIRPLUS_AUTO
+            | consts::FUSE_ATOMIC_O_TRUNC
+            | consts::FUSE_CACHE_SYMLINKS
+            | consts::FUSE_BIG_WRITES;
+        if self.config.writeback_cache {
+            wanted |= consts::FUSE_WRITEBACK_CACHE;
+        }
+        // Ask for each capability separately: an old kernel may lack some.
+        for bit in 0..32 {
+            let cap = wanted & (1 << bit);
+            if cap != 0 {
+                let _ = config.add_capabilities(cap);
+            }
+        }
+        let _ = config.set_max_write(1 << 20);
+        let _ = config
+            .set_max_readahead(1 << 20)
+            .or_else(|max| config.set_max_readahead(max));
+        let _ = config.set_max_background(64);
+        Ok(())
+    }
+
+    fn destroy(&mut self) {
+        self.persist_all();
+        let _ = self.db().compact_light();
+    }
+
     fn lookup(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEntry) {
-        let name = match name.to_str() {
-            Some(n) => n,
-            None => {
-                reply.error(libc::EINVAL);
-                return;
+        self.check_external_change();
+        let name_str = name_or_reply!(reply, name);
+        match self.db().lookup(parent as i64, name_str) {
+            Ok(Some(entry)) => {
+                self.track_name(parent, name);
+                self.reply_entry(reply, &entry);
             }
-        };
-
-        // Get parent path
-        let parent_path = match self.get_path(parent) {
-            Some(p) => p,
-            None => {
-                reply.error(libc::ENOENT);
-                return;
+            Ok(None) => {
+                if self.config.negative_ttl.is_zero() {
+                    reply.error(libc::ENOENT);
+                } else {
+                    self.track_name(parent, name);
+                    reply.entry(&self.config.negative_ttl, &negative_attr(), 0);
+                }
             }
-        };
-
-        // Build child path
-        let child_path = Self::child_path(&parent_path, name);
-
-        // Look up the entry
-        match self.fs.get_entry(&child_path) {
-            Ok(entry) => {
-                let attr = entry_to_attr(&entry);
-                self.cache_path(entry.id as u64, child_path);
-                reply.entry(&TTL, &attr, 0);
-            }
-            Err(e) => {
-                reply.error(Self::error_to_errno(&e));
-            }
+            Err(e) => reply.error(errno(&e)),
         }
     }
 
-    /// Get file attributes.
     fn getattr(&mut self, _req: &Request, ino: u64, reply: ReplyAttr) {
-        if ino == ROOT_INODE {
-            // Handle root specially - get it from the filesystem
-            match self.fs.get_entry("/") {
-                Ok(entry) => {
-                    let attr = entry_to_attr(&entry);
-                    reply.attr(&TTL, &attr);
-                }
-                Err(_) => {
-                    // Fallback to synthetic root attr
-                    reply.attr(&TTL, &root_attr(ROOT_INODE));
-                }
-            }
-            return;
-        }
-
-        // Get path for inode
-        let path = match self.get_path(ino) {
-            Some(p) => p,
-            None => {
-                reply.error(libc::ENOENT);
-                return;
-            }
-        };
-
-        // Get entry
-        match self.fs.get_entry(&path) {
-            Ok(entry) => {
-                let attr = entry_to_attr(&entry);
-                reply.attr(&TTL, &attr);
-            }
-            Err(e) => {
-                reply.error(Self::error_to_errno(&e));
-            }
-        }
+        self.check_external_change();
+        let (entry, live) = tryr!(reply, self.entry_live(ino));
+        let attr = tryr!(reply, self.attr_of_live(&entry, live));
+        reply.attr(&self.config.attr_ttl, &attr);
     }
 
-    /// Read directory entries.
-    fn readdir(
+    #[allow(clippy::too_many_arguments)]
+    fn setattr(
         &mut self,
         _req: &Request,
         ino: u64,
-        _fh: u64,
-        offset: i64,
-        mut reply: ReplyDirectory,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        size: Option<u64>,
+        atime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
+        _ctime: Option<SystemTime>,
+        _fh: Option<u64>,
+        _crtime: Option<SystemTime>,
+        _chgtime: Option<SystemTime>,
+        _bkuptime: Option<SystemTime>,
+        _flags: Option<u32>,
+        reply: ReplyAttr,
     ) {
-        // Get path for inode
-        let path = match self.get_path(ino) {
-            Some(p) => p,
-            None => {
-                reply.error(libc::ENOENT);
-                return;
-            }
-        };
-
-        // Get parent inode for ".."
-        let parent_ino = if ino == ROOT_INODE {
-            ROOT_INODE
-        } else {
-            // Try to get parent from the entry
-            match self.fs.get_entry(&path) {
-                Ok(entry) => entry.parent_id.map(|id| id as u64).unwrap_or(ROOT_INODE),
-                Err(_) => ROOT_INODE,
-            }
-        };
-
-        // Build entries list
-        let mut entries = vec![
-            (ino, fuser::FileType::Directory, ".".to_string()),
-            (parent_ino, fuser::FileType::Directory, "..".to_string()),
-        ];
-
-        // List directory contents
-        match self.fs.list_dir(&path) {
-            Ok(dir_entries) => {
-                for entry in dir_entries {
-                    let child_path = Self::child_path(&path, &entry.name);
-
-                    // Get the file ID for this entry
-                    if let Ok(file_entry) = self.fs.get_entry(&child_path) {
-                        let kind = if entry.file_type.is_dir() {
-                            fuser::FileType::Directory
-                        } else {
-                            fuser::FileType::RegularFile
-                        };
-
-                        self.cache_path(file_entry.id as u64, child_path);
-                        entries.push((file_entry.id as u64, kind, entry.name));
-                    }
-                }
-            }
-            Err(e) => {
-                reply.error(Self::error_to_errno(&e));
-                return;
-            }
-        }
-
-        // Return entries starting from offset
-        for (i, (ino, kind, name)) in entries.iter().enumerate().skip(offset as usize) {
-            if reply.add(*ino, (i + 1) as i64, *kind, name) {
-                break;
-            }
-        }
-
-        reply.ok();
-    }
-
-    /// Open a file.
-    fn open(&mut self, _req: &Request, ino: u64, flags: i32, reply: ReplyOpen) {
-        // Get path
-        let path = match self.get_path(ino) {
-            Some(p) => p,
-            None => {
-                reply.error(libc::ENOENT);
-                return;
-            }
-        };
-
-        // Check if file exists
-        match self.fs.get_entry(&path) {
-            Ok(entry) => {
-                if entry.is_dir() {
-                    reply.error(libc::EISDIR);
-                    return;
-                }
-
-                // Check readonly mode
-                let write_flags = libc::O_WRONLY | libc::O_RDWR | libc::O_APPEND | libc::O_TRUNC;
-                let is_write = (flags & write_flags) != 0;
-
-                if self.readonly && is_write {
-                    reply.error(libc::EROFS);
-                    return;
-                }
-
-                let truncate = (flags & libc::O_TRUNC) != 0;
-                let buffer = if is_write {
-                    if truncate {
-                        Some(Vec::new())
-                    } else {
-                        Some(match self.fs.read_file(&path) {
-                            Ok(data) => data,
-                            Err(VfsError::NotFound(_)) => Vec::new(),
-                            Err(e) => {
-                                reply.error(Self::error_to_errno(&e));
-                                return;
-                            }
-                        })
-                    }
-                } else {
-                    None
-                };
-
-                let fh = self.next_file_handle();
-                self.open_files.lock().unwrap().insert(
-                    fh,
-                    OpenFile {
-                        path,
-                        write: is_write,
-                        buffer,
-                        state: OpenFileState::Open,
-                    },
-                );
-
-                reply.opened(fh, 0);
-            }
-            Err(e) => {
-                reply.error(Self::error_to_errno(&e));
-            }
-        }
-    }
-
-    /// Read file contents.
-    fn read(
-        &mut self,
-        _req: &Request,
-        ino: u64,
-        fh: u64,
-        offset: i64,
-        size: u32,
-        _flags: i32,
-        _lock_owner: Option<u64>,
-        reply: ReplyData,
-    ) {
-        // Get path from file handle or inode
-        let buffered = {
-            let open_files = self.open_files.lock().unwrap();
-            if let Some(of) = open_files.get(&fh) {
-                of.buffer.clone()
-            } else {
-                None
-            }
-        };
-
-        if let Some(data) = buffered {
-            let offset = offset as usize;
-            let size = size as usize;
-
-            if offset >= data.len() {
-                reply.data(&[]);
-            } else {
-                let end = std::cmp::min(offset + size, data.len());
-                reply.data(&data[offset..end]);
-            }
-            return;
-        }
-
-        let path = match self.get_path(ino) {
-            Some(p) => p,
-            None => {
-                reply.error(libc::ENOENT);
-                return;
-            }
-        };
-
-        match self.fs.read_file(&path) {
-            Ok(data) => {
-                let offset = offset as usize;
-                let size = size as usize;
-
-                if offset >= data.len() {
-                    reply.data(&[]);
-                } else {
-                    let end = std::cmp::min(offset + size, data.len());
-                    reply.data(&data[offset..end]);
-                }
-            }
-            Err(e) => {
-                reply.error(Self::error_to_errno(&e));
-            }
-        }
-    }
-
-    /// Write to a file.
-    fn write(
-        &mut self,
-        _req: &Request,
-        _ino: u64,
-        fh: u64,
-        offset: i64,
-        data: &[u8],
-        _write_flags: u32,
-        _flags: i32,
-        _lock_owner: Option<u64>,
-        reply: ReplyWrite,
-    ) {
-        if self.readonly {
+        if self.config.readonly {
             reply.error(libc::EROFS);
             return;
         }
+        let entry = tryr!(reply, self.entry(ino));
 
-        let mut open_files = self.open_files.lock().unwrap();
-        let Some(open_file) = open_files.get_mut(&fh) else {
-            reply.error(libc::ENOENT);
-            return;
-        };
-
-        if !open_file.write {
-            reply.error(libc::EBADF);
-            return;
+        if let Some(new_size) = size {
+            if entry.is_dir() {
+                reply.error(libc::EISDIR);
+                return;
+            }
+            let temporary = !self.inodes.contains_key(&ino);
+            if temporary {
+                self.open_inode(&entry);
+            }
+            let result = (|| -> Result<(), VfsError> {
+                self.ensure_spill(ino, new_size == 0)?;
+                let spill = self.inodes.get_mut(&ino).unwrap().spill.as_mut().unwrap();
+                spill.file.set_len(new_size)?;
+                spill.size = new_size;
+                spill.dirty = true;
+                spill.last_write = now_ns();
+                spill.mtime_override = None;
+                Ok(())
+            })();
+            let closed = if temporary {
+                self.close_inode(ino)
+            } else {
+                Ok(())
+            };
+            tryr!(reply, result.and(closed));
         }
 
-        let Some(buffer) = open_file.buffer.as_mut() else {
-            reply.error(libc::EIO);
-            return;
+        let mtime_ns = mtime.map(time_or_now_ns);
+        let change = AttrChange {
+            mode: mode.map(|m| m & 0o7777),
+            uid: uid.map(|u| (u != self.uid).then_some(u)),
+            gid: gid.map(|g| (g != self.gid).then_some(g)),
+            atime_ns: atime.map(time_or_now_ns),
+            mtime_ns,
         };
-
-        Self::apply_write(buffer, offset as usize, data);
-        open_file.state = OpenFileState::Dirty;
-        reply.written(data.len() as u32);
-    }
-
-    /// Release (close) a file.
-    fn release(
-        &mut self,
-        _req: &Request,
-        _ino: u64,
-        fh: u64,
-        _flags: i32,
-        _lock_owner: Option<u64>,
-        _flush: bool,
-        reply: ReplyEmpty,
-    ) {
-        if let Err(e) = self.persist_open_file(fh) {
-            reply.error(Self::error_to_errno(&e));
-            return;
+        if let Some(t) = mtime_ns {
+            if let Some(spill) = self.inodes.get_mut(&ino).and_then(|st| st.spill.as_mut()) {
+                spill.mtime_override = Some(t);
+            }
         }
-        self.open_files.lock().unwrap().remove(&fh);
-        reply.ok();
+        let updated = tryr!(reply, self.db().set_attrs(entry.inode(), &change));
+        if let Some(st) = self.inodes.get_mut(&ino) {
+            st.entry.mode = updated.mode;
+            st.entry.uid = updated.uid;
+            st.entry.gid = updated.gid;
+        }
+        let attr = tryr!(reply, self.attr_of(&updated));
+        reply.attr(&self.config.attr_ttl, &attr);
     }
 
-    /// Create a file.
-    fn create(
+    fn readlink(&mut self, _req: &Request, ino: u64, reply: ReplyData) {
+        let entry = tryr!(reply, self.entry(ino));
+        match entry.link_target {
+            Some(t) if entry.is_symlink() => {
+                match (t.strip_prefix(SCRATCH_PREFIX), &self.config.scratch_root) {
+                    (Some(rel), Some(root)) => {
+                        let dir = root.join(rel);
+                        tryr!(reply, std::fs::create_dir_all(&dir).map_err(VfsError::from));
+                        reply.data(dir.as_os_str().as_bytes());
+                    }
+                    _ => reply.data(t.as_bytes()),
+                }
+            }
+            _ => reply.error(libc::EINVAL),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mknod(
         &mut self,
-        _req: &Request,
+        req: &Request,
         parent: u64,
         name: &OsStr,
-        _mode: u32,
+        mode: u32,
         _umask: u32,
-        _flags: i32,
-        reply: fuser::ReplyCreate,
+        _rdev: u32,
+        reply: ReplyEntry,
     ) {
-        if self.readonly {
+        if self.config.readonly {
             reply.error(libc::EROFS);
             return;
         }
-
-        let name = match name.to_str() {
-            Some(n) => n,
-            None => {
-                reply.error(libc::EINVAL);
-                return;
-            }
-        };
-
-        // Get parent path
-        let parent_path = match self.get_path(parent) {
-            Some(p) => p,
-            None => {
-                reply.error(libc::ENOENT);
-                return;
-            }
-        };
-
-        let child_path = Self::child_path(&parent_path, name);
-
-        // Create empty file
-        match self.fs.write_file(&child_path, &[]) {
-            Ok(()) => {
-                // Get the created entry
-                match self.fs.get_entry(&child_path) {
-                    Ok(entry) => {
-                        let attr = entry_to_attr(&entry);
-                        self.cache_path(entry.id as u64, child_path.clone());
-
-                        let fh = self.next_file_handle();
-                        self.open_files.lock().unwrap().insert(
-                            fh,
-                            OpenFile {
-                                path: child_path,
-                                write: true,
-                                buffer: Some(Vec::new()),
-                                state: OpenFileState::Open,
-                            },
-                        );
-
-                        reply.created(&TTL, &attr, 0, fh, 0);
-                    }
-                    Err(e) => {
-                        reply.error(Self::error_to_errno(&e));
-                    }
-                }
-            }
-            Err(e) => {
-                reply.error(Self::error_to_errno(&e));
-            }
-        }
-    }
-
-    /// Remove a file.
-    fn unlink(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEmpty) {
-        if self.readonly {
-            reply.error(libc::EROFS);
+        let name = name_or_reply!(reply, name);
+        if mode & libc::S_IFMT != libc::S_IFREG && mode & libc::S_IFMT != 0 {
+            // FIFOs, sockets and device nodes cannot be stored in a vault.
+            reply.error(libc::EOPNOTSUPP);
             return;
         }
-
-        let name = match name.to_str() {
-            Some(n) => n,
-            None => {
-                reply.error(libc::EINVAL);
-                return;
-            }
-        };
-
-        let parent_path = match self.get_path(parent) {
-            Some(p) => p,
-            None => {
-                reply.error(libc::ENOENT);
-                return;
-            }
-        };
-
-        let child_path = Self::child_path(&parent_path, name);
-
-        // Get entry to find its inode before deletion
-        let ino = self.fs.get_entry(&child_path).ok().map(|e| e.id as u64);
-
-        match self.fs.remove(&child_path, false) {
-            Ok(()) => {
-                if let Some(ino) = ino {
-                    self.uncache_path(ino);
-                }
-                reply.ok();
-            }
-            Err(e) => {
-                reply.error(Self::error_to_errno(&e));
-            }
-        }
+        let (uid, gid) = self.owner(req);
+        let entry = tryr!(
+            reply,
+            self.db()
+                .create_node(parent as i64, name, NodeKind::File, mode & 0o7777, uid, gid)
+        );
+        self.reply_entry(reply, &entry);
     }
 
-    /// Create a directory.
     fn mkdir(
         &mut self,
-        _req: &Request,
+        req: &Request,
         parent: u64,
         name: &OsStr,
-        _mode: u32,
+        mode: u32,
         _umask: u32,
         reply: ReplyEntry,
     ) {
-        if self.readonly {
+        if self.config.readonly {
             reply.error(libc::EROFS);
             return;
         }
-
-        let name = match name.to_str() {
-            Some(n) => n,
-            None => {
-                reply.error(libc::EINVAL);
-                return;
-            }
-        };
-
-        let parent_path = match self.get_path(parent) {
-            Some(p) => p,
-            None => {
-                reply.error(libc::ENOENT);
-                return;
-            }
-        };
-
-        let child_path = Self::child_path(&parent_path, name);
-
-        match self.fs.create_dir(&child_path) {
-            Ok(()) => match self.fs.get_entry(&child_path) {
-                Ok(entry) => {
-                    let attr = entry_to_attr(&entry);
-                    self.cache_path(entry.id as u64, child_path);
-                    reply.entry(&TTL, &attr, 0);
-                }
-                Err(e) => {
-                    reply.error(Self::error_to_errno(&e));
-                }
-            },
-            Err(e) => {
-                reply.error(Self::error_to_errno(&e));
-            }
-        }
+        let name = name_or_reply!(reply, name);
+        let (uid, gid) = self.owner(req);
+        let entry = tryr!(
+            reply,
+            self.db()
+                .create_node(parent as i64, name, NodeKind::Dir, mode & 0o7777, uid, gid)
+        );
+        self.reply_entry(reply, &entry);
     }
 
-    /// Remove a directory.
+    fn unlink(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        if self.config.readonly {
+            reply.error(libc::EROFS);
+            return;
+        }
+        let name = name_or_reply!(reply, name);
+        tryr!(reply, self.db().remove_node(parent as i64, name, false));
+        reply.ok();
+    }
+
     fn rmdir(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEmpty) {
-        if self.readonly {
+        if self.config.readonly {
             reply.error(libc::EROFS);
             return;
         }
-
-        let name = match name.to_str() {
-            Some(n) => n,
-            None => {
-                reply.error(libc::EINVAL);
-                return;
-            }
-        };
-
-        let parent_path = match self.get_path(parent) {
-            Some(p) => p,
-            None => {
-                reply.error(libc::ENOENT);
-                return;
-            }
-        };
-
-        let child_path = Self::child_path(&parent_path, name);
-
-        // Get inode before deletion
-        let ino = self.fs.get_entry(&child_path).ok().map(|e| e.id as u64);
-
-        match self.fs.remove(&child_path, false) {
-            Ok(()) => {
-                if let Some(ino) = ino {
-                    self.uncache_path(ino);
-                }
-                reply.ok();
-            }
-            Err(e) => {
-                reply.error(Self::error_to_errno(&e));
-            }
-        }
+        let name = name_or_reply!(reply, name);
+        tryr!(reply, self.db().remove_node(parent as i64, name, true));
+        reply.ok();
     }
 
-    /// Rename a file or directory.
+    fn symlink(
+        &mut self,
+        req: &Request,
+        parent: u64,
+        name: &OsStr,
+        link: &std::path::Path,
+        reply: ReplyEntry,
+    ) {
+        if self.config.readonly {
+            reply.error(libc::EROFS);
+            return;
+        }
+        let name = name_or_reply!(reply, name);
+        let Some(target) = link.to_str() else {
+            reply.error(libc::EINVAL);
+            return;
+        };
+        let (uid, gid) = self.owner(req);
+        let entry = tryr!(
+            reply,
+            self.db().create_node(
+                parent as i64,
+                name,
+                NodeKind::Symlink(target.to_string()),
+                0o777,
+                uid,
+                gid
+            )
+        );
+        self.reply_entry(reply, &entry);
+    }
+
     fn rename(
         &mut self,
         _req: &Request,
@@ -698,269 +725,454 @@ impl Filesystem for VfsFilesystem {
         flags: u32,
         reply: ReplyEmpty,
     ) {
-        if self.readonly {
+        if self.config.readonly {
             reply.error(libc::EROFS);
             return;
         }
-
-        let name = match name.to_str() {
-            Some(n) => n,
-            None => {
-                reply.error(libc::EINVAL);
-                return;
-            }
-        };
-
-        let newname = match newname.to_str() {
-            Some(n) => n,
-            None => {
-                reply.error(libc::EINVAL);
-                return;
-            }
-        };
-
-        let parent_path = match self.get_path(parent) {
-            Some(p) => p,
-            None => {
-                reply.error(libc::ENOENT);
-                return;
-            }
-        };
-
-        let newparent_path = match self.get_path(newparent) {
-            Some(p) => p,
-            None => {
-                reply.error(libc::ENOENT);
-                return;
-            }
-        };
-
-        let old_path = Self::child_path(&parent_path, name);
-        let new_path = Self::child_path(&newparent_path, newname);
-
-        // Linux renameat2 flags: RENAME_EXCHANGE / RENAME_WHITEOUT are not supported;
-        // RENAME_NOREPLACE is.
+        let name = name_or_reply!(reply, name);
+        let newname = name_or_reply!(reply, newname);
         #[cfg(target_os = "linux")]
-        {
+        let noreplace = {
             if flags & !libc::RENAME_NOREPLACE != 0 {
+                // RENAME_EXCHANGE and RENAME_WHITEOUT are not supported.
                 reply.error(libc::EINVAL);
                 return;
             }
-            if flags & libc::RENAME_NOREPLACE != 0 && self.fs.get_entry(&new_path).is_ok() {
-                reply.error(libc::EEXIST);
-                return;
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = flags;
-
-        // Get old inode
-        let old_ino = self.fs.get_entry(&old_path).ok().map(|e| e.id as u64);
-
-        // rename(2) replaces an existing destination (git's index.lock -> index, editors'
-        // atomic saves); `move_entry` has `mv` semantics and would fail with EEXIST.
-        match self.fs.rename_replace(&old_path, &new_path) {
-            Ok(replaced) => {
-                if let Some(ino) = replaced {
-                    self.uncache_path(ino as u64);
-                }
-                // Update path cache
-                if let Some(ino) = old_ino {
-                    self.uncache_path(ino);
-                    self.cache_path(ino, new_path);
-                }
-                reply.ok();
-            }
-            Err(e) => {
-                reply.error(Self::error_to_errno(&e));
-            }
-        }
-    }
-
-    /// Get filesystem statistics.
-    fn statfs(&mut self, _req: &Request, _ino: u64, reply: ReplyStatfs) {
-        // Get vault stats
-        let stats = self.fs.backend().get_vault_stats();
-
-        match stats {
-            Ok(stats) => {
-                // Report reasonable values
-                let blocks = stats.total_size_bytes / BLOCK_SIZE as u64 + 1;
-                let files = stats.files + stats.directories;
-
-                reply.statfs(
-                    blocks * 10,   // Total blocks (give 10x headroom)
-                    blocks * 9,    // Free blocks
-                    blocks * 9,    // Available blocks
-                    files + 10000, // Total inodes
-                    10000,         // Free inodes
-                    BLOCK_SIZE,    // Block size
-                    255,           // Max name length
-                    BLOCK_SIZE,    // Fragment size
-                );
-            }
-            Err(_) => {
-                // Return default stats on error
-                reply.statfs(
-                    1000000, // blocks
-                    900000,  // bfree
-                    900000,  // bavail
-                    100000,  // files
-                    90000,   // ffree
-                    BLOCK_SIZE, 255, BLOCK_SIZE,
-                );
-            }
-        }
-    }
-
-    /// Flush file data.
-    fn flush(&mut self, _req: &Request, _ino: u64, fh: u64, _lock_owner: u64, reply: ReplyEmpty) {
-        match self.persist_open_file(fh) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(Self::error_to_errno(&e)),
-        }
-    }
-
-    /// Sync file data.
-    fn fsync(&mut self, _req: &Request, _ino: u64, fh: u64, _datasync: bool, reply: ReplyEmpty) {
-        match self.persist_open_file(fh) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(Self::error_to_errno(&e)),
-        }
-    }
-
-    /// Open a directory.
-    fn opendir(&mut self, _req: &Request, ino: u64, _flags: i32, reply: ReplyOpen) {
-        // Verify directory exists
-        let path = match self.get_path(ino) {
-            Some(p) => p,
-            None => {
-                reply.error(libc::ENOENT);
-                return;
-            }
+            flags & libc::RENAME_NOREPLACE != 0
         };
-
-        match self.fs.get_entry(&path) {
-            Ok(entry) => {
-                if !entry.is_dir() {
-                    reply.error(libc::ENOTDIR);
-                    return;
-                }
-                // Return a dummy file handle
-                reply.opened(0, 0);
-            }
-            Err(e) => {
-                reply.error(Self::error_to_errno(&e));
-            }
-        }
-    }
-
-    /// Release (close) a directory.
-    fn releasedir(&mut self, _req: &Request, _ino: u64, _fh: u64, _flags: i32, reply: ReplyEmpty) {
+        #[cfg(not(target_os = "linux"))]
+        let noreplace = {
+            let _ = flags;
+            false
+        };
+        tryr!(
+            reply,
+            self.db()
+                .rename_node(parent as i64, name, newparent as i64, newname, noreplace)
+        );
         reply.ok();
     }
 
-    /// Set file attributes (mainly for truncate).
-    fn setattr(
+    fn link(
         &mut self,
         _req: &Request,
         ino: u64,
-        _mode: Option<u32>,
-        _uid: Option<u32>,
-        _gid: Option<u32>,
-        size: Option<u64>,
-        _atime: Option<fuser::TimeOrNow>,
-        _mtime: Option<fuser::TimeOrNow>,
-        _ctime: Option<std::time::SystemTime>,
-        fh: Option<u64>,
-        _crtime: Option<std::time::SystemTime>,
-        _chgtime: Option<std::time::SystemTime>,
-        _bkuptime: Option<std::time::SystemTime>,
-        _flags: Option<u32>,
-        reply: ReplyAttr,
+        newparent: u64,
+        newname: &OsStr,
+        reply: ReplyEntry,
     ) {
-        if self.readonly {
+        if self.config.readonly {
             reply.error(libc::EROFS);
             return;
         }
+        let newname = name_or_reply!(reply, newname);
+        // Save pending writes first: the new name copies the stored content reference.
+        tryr!(reply, self.persist(ino));
+        let entry = tryr!(
+            reply,
+            self.db().link_node(ino as i64, newparent as i64, newname)
+        );
+        self.reply_entry(reply, &entry);
+    }
 
-        let path = match self.get_path(ino) {
-            Some(p) => p,
-            None => {
-                reply.error(libc::ENOENT);
+    fn open(&mut self, _req: &Request, ino: u64, flags: i32, reply: ReplyOpen) {
+        self.check_external_change();
+        let entry = tryr!(reply, self.entry(ino));
+        if entry.is_dir() {
+            reply.error(libc::EISDIR);
+            return;
+        }
+        let write = flags & libc::O_ACCMODE != libc::O_RDONLY;
+        if write && self.config.readonly {
+            reply.error(libc::EROFS);
+            return;
+        }
+        self.open_inode(&entry);
+        if write && flags & libc::O_TRUNC != 0 {
+            if let Err(e) = self.ensure_spill(ino, true) {
+                let _ = self.close_inode(ino);
+                reply.error(errno(&e));
+                return;
+            }
+        }
+        let fh = self.alloc_fh();
+        self.handles.insert(fh, Handle { ino, write });
+        let hash = self.inodes.get(&ino).and_then(|st| st.hash);
+        let open_flags = self.open_flags_for(ino, hash);
+        if let Some(h) = hash {
+            self.cached_hash.insert(ino, h);
+        }
+        reply.opened(fh, open_flags);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create(
+        &mut self,
+        req: &Request,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        _umask: u32,
+        flags: i32,
+        reply: ReplyCreate,
+    ) {
+        if self.config.readonly {
+            reply.error(libc::EROFS);
+            return;
+        }
+        let name = name_or_reply!(reply, name);
+        let (uid, gid) = self.owner(req);
+        let entry = match self.db().create_node(
+            parent as i64,
+            name,
+            NodeKind::File,
+            mode & 0o7777,
+            uid,
+            gid,
+        ) {
+            Ok(e) => e,
+            Err(VfsError::AlreadyExists(_)) if flags & libc::O_EXCL == 0 => {
+                // Raced with another creator: open the existing file instead.
+                match self.db().lookup(parent as i64, name) {
+                    Ok(Some(e)) if !e.is_dir() => e,
+                    _ => {
+                        reply.error(libc::EEXIST);
+                        return;
+                    }
+                }
+            }
+            Err(e) => {
+                reply.error(errno(&e));
                 return;
             }
         };
+        let attr = tryr!(reply, self.attr_of(&entry));
+        let ino = attr.ino;
+        self.open_inode(&entry);
+        let fh = self.alloc_fh();
+        let write = flags & libc::O_ACCMODE != libc::O_RDONLY;
+        self.handles.insert(fh, Handle { ino, write });
+        self.track_inode(ino);
+        reply.created(&self.config.entry_ttl, &attr, 0, fh, 0);
+    }
 
-        // Handle truncate
-        if let Some(new_size) = size {
-            if let Some(fh) = fh {
-                let mut open_files = self.open_files.lock().unwrap();
-                if let Some(open_file) = open_files.get_mut(&fh) {
-                    if let Some(buffer) = open_file.buffer.as_mut() {
-                        buffer.resize(new_size as usize, 0);
-                        open_file.state = OpenFileState::Dirty;
-                    } else {
-                        reply.error(libc::EBADF);
-                        return;
-                    }
-                } else {
-                    reply.error(libc::ENOENT);
+    #[allow(clippy::too_many_arguments)]
+    fn read(
+        &mut self,
+        _req: &Request,
+        ino: u64,
+        _fh: u64,
+        offset: i64,
+        size: u32,
+        _flags: i32,
+        _lock_owner: Option<u64>,
+        reply: ReplyData,
+    ) {
+        let offset = offset.max(0) as u64;
+        if let Some(st) = self.inodes.get(&ino) {
+            if let Some(spill) = &st.spill {
+                if offset >= spill.size {
+                    reply.data(&[]);
                     return;
                 }
-            } else {
-                let content = match self.fs.read_file(&path) {
-                    Ok(c) => c,
-                    Err(VfsError::NotFound(_)) => Vec::new(),
-                    Err(e) => {
-                        reply.error(Self::error_to_errno(&e));
-                        return;
-                    }
-                };
+                let len = (size as u64).min(spill.size - offset) as usize;
+                let mut buf = vec![0u8; len];
+                let n = tryr!(
+                    reply,
+                    spill.file.read_at(&mut buf, offset).map_err(VfsError::from)
+                );
+                reply.data(&buf[..n]);
+                return;
+            }
+            let Some(hash) = st.hash else {
+                reply.data(&[]);
+                return;
+            };
+            if offset >= st.entry.size {
+                reply.data(&[]);
+                return;
+            }
+            let len = (size as u64).min(st.entry.size - offset) as usize;
+            let mut buf = vec![0u8; len];
+            let n = tryr!(reply, self.db().read_blob_at(&hash, offset, &mut buf));
+            reply.data(&buf[..n]);
+            return;
+        }
+        // Not open (should not happen): read the stored content.
+        let entry = tryr!(reply, self.entry(ino));
+        let Some(hash) = entry.content_hash else {
+            reply.data(&[]);
+            return;
+        };
+        let len = (size as u64).min(entry.size.saturating_sub(offset)) as usize;
+        let mut buf = vec![0u8; len];
+        let n = tryr!(reply, self.db().read_blob_at(&hash, offset, &mut buf));
+        reply.data(&buf[..n]);
+    }
 
-                let new_content = if new_size == 0 {
-                    Vec::new()
-                } else if new_size as usize <= content.len() {
-                    content[..new_size as usize].to_vec()
-                } else {
-                    let mut new = content;
-                    new.resize(new_size as usize, 0);
-                    new
-                };
-
-                if let Err(e) = self.fs.write_file(&path, &new_content) {
-                    reply.error(Self::error_to_errno(&e));
+    #[allow(clippy::too_many_arguments)]
+    fn write(
+        &mut self,
+        _req: &Request,
+        ino: u64,
+        fh: u64,
+        offset: i64,
+        data: &[u8],
+        _write_flags: u32,
+        _flags: i32,
+        _lock_owner: Option<u64>,
+        reply: ReplyWrite,
+    ) {
+        if self.config.readonly {
+            reply.error(libc::EROFS);
+            return;
+        }
+        match self.handles.get(&fh) {
+            Some(h) if h.write || self.config.writeback_cache => {}
+            Some(_) => {
+                reply.error(libc::EBADF);
+                return;
+            }
+            None => {
+                // Writeback of mmap'ed pages may arrive on any handle; require an open inode.
+                if !self.inodes.contains_key(&ino) {
+                    reply.error(libc::EBADF);
                     return;
-                }
-
-                // A handle may already be open on this path. Without ATOMIC_O_TRUNC the kernel
-                // issues open() first and setattr(size) second, so an open handle is holding a
-                // buffer of the pre-truncation content. Writing the file alone is not enough: the
-                // handle would flush that stale buffer back on release, resurrecting the tail of
-                // the old content past the end of the new data. Resize every buffer on this path
-                // so the truncation is visible to handles that are already open.
-                let mut open_files = self.open_files.lock().unwrap();
-                for open_file in open_files.values_mut() {
-                    if open_file.path != path {
-                        continue;
-                    }
-                    if let Some(buffer) = open_file.buffer.as_mut() {
-                        buffer.resize(new_size as usize, 0);
-                        open_file.state = OpenFileState::Dirty;
-                    }
                 }
             }
         }
+        tryr!(reply, self.ensure_spill(ino, false));
+        let spill = self.inodes.get_mut(&ino).unwrap().spill.as_mut().unwrap();
+        let offset = offset.max(0) as u64;
+        tryr!(
+            reply,
+            spill
+                .file
+                .write_all_at(data, offset)
+                .map_err(VfsError::from)
+        );
+        spill.size = spill.size.max(offset + data.len() as u64);
+        spill.dirty = true;
+        spill.last_write = now_ns();
+        spill.mtime_override = None;
+        reply.written(data.len() as u32);
+    }
 
-        // Return updated attributes
-        match self.fs.get_entry(&path) {
-            Ok(entry) => {
-                let attr = entry_to_attr(&entry);
-                reply.attr(&TTL, &attr);
-            }
-            Err(e) => {
-                reply.error(Self::error_to_errno(&e));
-            }
+    fn flush(&mut self, _req: &Request, ino: u64, _fh: u64, _lock_owner: u64, reply: ReplyEmpty) {
+        tryr!(reply, self.persist(ino));
+        reply.ok();
+    }
+
+    fn release(
+        &mut self,
+        _req: &Request,
+        _ino: u64,
+        fh: u64,
+        _flags: i32,
+        _lock_owner: Option<u64>,
+        _flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        let Some(handle) = self.handles.remove(&fh) else {
+            reply.ok();
+            return;
+        };
+        tryr!(reply, self.close_inode(handle.ino));
+        reply.ok();
+    }
+
+    fn fsync(&mut self, _req: &Request, ino: u64, _fh: u64, _datasync: bool, reply: ReplyEmpty) {
+        tryr!(reply, self.persist(ino));
+        reply.ok();
+    }
+
+    fn opendir(&mut self, _req: &Request, ino: u64, _flags: i32, reply: ReplyOpen) {
+        self.check_external_change();
+        let entry = tryr!(reply, self.entry(ino));
+        if !entry.is_dir() {
+            reply.error(libc::ENOTDIR);
+            return;
         }
+        let children = tryr!(reply, self.db().list_children(ino as i64));
+        let fh = self.alloc_fh();
+        self.dirs.insert(fh, children);
+        reply.opened(fh, 0);
+    }
+
+    fn readdir(
+        &mut self,
+        _req: &Request,
+        ino: u64,
+        fh: u64,
+        offset: i64,
+        mut reply: ReplyDirectory,
+    ) {
+        let Some(children) = self.dirs.get(&fh) else {
+            reply.error(libc::EBADF);
+            return;
+        };
+        let parent = tryr!(reply, self.entry(ino))
+            .parent_id
+            .unwrap_or(ino as i64) as u64;
+        let mut i = offset.max(0) as usize;
+        loop {
+            let (child_ino, kind, name): (u64, fuser::FileType, &OsStr) = match i {
+                0 => (ino, fuser::FileType::Directory, OsStr::new(".")),
+                1 => (parent, fuser::FileType::Directory, OsStr::new("..")),
+                n => match children.get(n - 2) {
+                    Some(c) => (
+                        c.inode() as u64,
+                        match c.file_type {
+                            crate::fs::FileType::Directory => fuser::FileType::Directory,
+                            crate::fs::FileType::Symlink => fuser::FileType::Symlink,
+                            crate::fs::FileType::File => fuser::FileType::RegularFile,
+                        },
+                        OsStr::from_bytes(c.name.as_bytes()),
+                    ),
+                    None => break,
+                },
+            };
+            if reply.add(child_ino, (i + 1) as i64, kind, name) {
+                break;
+            }
+            i += 1;
+        }
+        reply.ok();
+    }
+
+    fn readdirplus(
+        &mut self,
+        _req: &Request,
+        ino: u64,
+        fh: u64,
+        offset: i64,
+        mut reply: ReplyDirectoryPlus,
+    ) {
+        let Some(children) = self.dirs.get(&fh).cloned() else {
+            reply.error(libc::EBADF);
+            return;
+        };
+        let dir = tryr!(reply, self.entry(ino));
+        let parent = match dir.parent_id {
+            Some(p) => tryr!(reply, self.entry(p as u64)),
+            None => dir.clone(),
+        };
+        let mut i = offset.max(0) as usize;
+        loop {
+            let (entry, name): (&FileEntry, &OsStr) = match i {
+                0 => (&dir, OsStr::new(".")),
+                1 => (&parent, OsStr::new("..")),
+                n => match children.get(n - 2) {
+                    Some(c) => (c, OsStr::from_bytes(c.name.as_bytes())),
+                    None => break,
+                },
+            };
+            let attr = tryr!(reply, self.attr_of(entry));
+            if i >= 2 {
+                self.track_inode(attr.ino);
+                self.track_name(ino, name);
+            }
+            if reply.add(
+                attr.ino,
+                (i + 1) as i64,
+                name,
+                &self.config.entry_ttl,
+                &attr,
+                0,
+            ) {
+                break;
+            }
+            i += 1;
+        }
+        reply.ok();
+    }
+
+    fn releasedir(&mut self, _req: &Request, _ino: u64, fh: u64, _flags: i32, reply: ReplyEmpty) {
+        self.dirs.remove(&fh);
+        reply.ok();
+    }
+
+    fn fsyncdir(
+        &mut self,
+        _req: &Request,
+        _ino: u64,
+        _fh: u64,
+        _datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        reply.ok();
+    }
+
+    fn statfs(&mut self, _req: &Request, _ino: u64, reply: ReplyStatfs) {
+        // Report the free space of the disk the vault lives on: tools check it before writing.
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        let dir = std::ffi::CString::new(self.config.spill_dir.as_os_str().as_bytes())
+            .unwrap_or_default();
+        let rc = unsafe { libc::statvfs(dir.as_ptr(), &mut st) };
+        if rc == 0 {
+            let scale = (st.f_frsize as u64).max(1) / BLOCK_SIZE as u64;
+            let scale = scale.max(1);
+            reply.statfs(
+                st.f_blocks as u64 * scale,
+                st.f_bfree as u64 * scale,
+                st.f_bavail as u64 * scale,
+                st.f_files as u64,
+                st.f_ffree as u64,
+                BLOCK_SIZE,
+                NAME_MAX as u32,
+                BLOCK_SIZE,
+            );
+        } else {
+            reply.statfs(
+                1 << 24,
+                1 << 23,
+                1 << 23,
+                1 << 20,
+                1 << 19,
+                BLOCK_SIZE,
+                255,
+                BLOCK_SIZE,
+            );
+        }
+    }
+
+    fn access(&mut self, _req: &Request, ino: u64, _mask: i32, reply: ReplyEmpty) {
+        // The kernel checks permissions itself (`default_permissions`); only existence here.
+        tryr!(reply, self.entry(ino));
+        reply.ok();
+    }
+
+    fn fallocate(
+        &mut self,
+        _req: &Request,
+        ino: u64,
+        _fh: u64,
+        offset: i64,
+        length: i64,
+        mode: i32,
+        reply: ReplyEmpty,
+    ) {
+        if self.config.readonly {
+            reply.error(libc::EROFS);
+            return;
+        }
+        if mode != 0 {
+            reply.error(libc::EOPNOTSUPP);
+            return;
+        }
+        if !self.inodes.contains_key(&ino) {
+            reply.error(libc::EBADF);
+            return;
+        }
+        tryr!(reply, self.ensure_spill(ino, false));
+        let spill = self.inodes.get_mut(&ino).unwrap().spill.as_mut().unwrap();
+        let end = (offset.max(0) + length.max(0)) as u64;
+        if end > spill.size {
+            tryr!(reply, spill.file.set_len(end).map_err(VfsError::from));
+            spill.size = end;
+            spill.dirty = true;
+            spill.last_write = now_ns();
+        }
+        reply.ok();
     }
 }

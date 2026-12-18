@@ -68,7 +68,7 @@ rustyline = "17"
 shlex = "1"
 
 # FUSE filesystem (optional)
-fuser = { version = "0.14", optional = true }
+fuser = { version = "0.14", optional = true, features = ["abi-7-31"] }
 libc = { version = "0.2" }
 
 [features]
