@@ -18,6 +18,19 @@ cargo bench -- multi_vault
 
 ---
 
+## Per-agent checkouts on real repos (vs git worktrees)
+
+[docs/benchmarks/agents-vs-worktrees.md](docs/benchmarks/agents-vs-worktrees.md) compares agentvfs
+fork-and-mount with git worktrees (cold, shared caches, sparse), fuse-overlayfs and `cp -a` on a
+real Astro/npm project and a real Cargo workspace. It measures create time, disk, first and
+incremental builds, the agent search workload and isolation, and probes FUSE correctness.
+
+The script is `scripts/bench-agents-vs-worktrees.sh`. The headline result: an agentvfs fork costs
+about 40 ms and 1–10 MiB per agent, and isolates `.git` as well. Builds inside the mount, however,
+are 4–5× slower or fail outright: there are no symlinks, file modes or shared mmap.
+
+---
+
 ## Single Vault Throughput
 
 ### Write (per file)

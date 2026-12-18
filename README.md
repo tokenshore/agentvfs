@@ -160,6 +160,8 @@ Run `avfs --help` for the full command reference, or see the [command documentat
 
 See [BENCHMARKS.md](BENCHMARKS.md) for detailed performance data across SQLite, Sled, and LMDB backends—including single-vault throughput, concurrent agent workloads, and multi-vault scale tests.
 
+For a comparison against git worktrees, fuse-overlayfs and `cp -a` on real npm and Cargo projects, see [docs/benchmarks/agents-vs-worktrees.md](docs/benchmarks/agents-vs-worktrees.md). It covers per-agent create time, disk, builds, search and isolation, plus the known FUSE gaps.
+
 Highlights (SQLite on Apple M3 Pro):
 - **Reads:** 109 MiB/s (1 KB) → 4.5 GiB/s (1 MB)
 - **Writes:** 9.2 MiB/s (1 KB) → 163.6 MiB/s (1 MB)

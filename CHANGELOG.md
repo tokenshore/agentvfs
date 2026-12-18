@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `scripts/bench-agents-vs-worktrees.sh`: per-agent checkout benchmark against git worktrees, fuse-overlayfs and `cp -a` on real repos ([results](docs/benchmarks/agents-vs-worktrees.md))
 - LMDB storage backend with Tantivy full-text search (optional feature: `lmdb-backend`)
 - Sled storage backend with Tantivy full-text search (optional feature: `sled-backend`)
 - Comprehensive test suite with unit and integration tests
@@ -18,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Homebrew formula (`packaging/homebrew/avfs.rb`)
 - AUR PKGBUILD (`packaging/aur/PKGBUILD`)
 - `CONTRIBUTING.md` with contribution guidelines
+
+### Fixed
+- FUSE `rename` now replaces an existing destination (rename(2) semantics) instead of failing with `EEXIST`, so `git commit`, `git config` and editors' atomic saves work inside a mount; honours `RENAME_NOREPLACE`
 
 ### Changed
 - Updated documentation for new backend support
