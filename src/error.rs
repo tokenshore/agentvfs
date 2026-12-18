@@ -53,6 +53,14 @@ pub enum VfsError {
     #[error("quota exceeded: {0}")]
     QuotaExceeded(String),
 
+    /// Operation not permitted (EPERM).
+    #[error("operation not permitted: {0}")]
+    PermissionDenied(String),
+
+    /// Operation not supported by this vault or backend.
+    #[error("not supported: {0}")]
+    Unsupported(String),
+
     /// SQLite storage backend error.
     #[error("sqlite error: {0}")]
     Storage(#[from] rusqlite::Error),
@@ -112,6 +120,10 @@ impl VfsError {
             VfsError::VaultExists(s) => ("VaultExists", self.to_string(), Some(s.clone())),
             VfsError::NoActiveVault => ("NoActiveVault", self.to_string(), None),
             VfsError::QuotaExceeded(s) => ("QuotaExceeded", self.to_string(), Some(s.clone())),
+            VfsError::PermissionDenied(s) => {
+                ("PermissionDenied", self.to_string(), Some(s.clone()))
+            }
+            VfsError::Unsupported(s) => ("Unsupported", self.to_string(), Some(s.clone())),
             VfsError::Storage(e) => ("StorageError", e.to_string(), None),
             VfsError::Io(e) => ("IoError", e.to_string(), None),
             VfsError::Json(e) => ("JsonError", e.to_string(), None),

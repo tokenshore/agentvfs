@@ -124,6 +124,32 @@ impl BlobStore {
             .unwrap_or(false))
     }
 
+    /// Size of the blob with this hash, if present.
+    pub fn len_of(&self, hash: &[u8; 32]) -> Result<Option<u64>> {
+        let conn = self.conn.lock().unwrap();
+        blob_len(&conn, "contents", hash)
+    }
+
+    /// Read up to `buf.len()` bytes of a blob starting at `offset`, without loading the whole
+    /// blob. Returns the number of bytes read (0 at or past the end), or `None` if the blob is
+    /// not in this store.
+    pub fn read_at(&self, hash: &[u8; 32], offset: u64, buf: &mut [u8]) -> Result<Option<usize>> {
+        let conn = self.conn.lock().unwrap();
+        blob_read_at(&conn, "contents", hash, offset, buf)
+    }
+
+    /// Store `size` bytes from `reader` under `hash` (already computed by the caller), streaming
+    /// in fixed-size chunks so memory stays bounded. Idempotent.
+    pub fn put_from_reader(
+        &self,
+        hash: &[u8; 32],
+        reader: &mut dyn std::io::Read,
+        size: u64,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        blob_put_streaming(&conn, "contents", hash, reader, size, true)
+    }
+
     /// Raw delete by hash slice.
     pub fn delete_raw(&self, hash: &[u8]) -> Result<()> {
         let conn = self.conn.lock().unwrap();
@@ -179,4 +205,118 @@ impl BlobStore {
         }
         Ok((orphans, bytes))
     }
+}
+
+/// Chunk size for streaming blob I/O.
+pub(crate) const BLOB_CHUNK: usize = 1 << 20;
+
+/// Size of the blob with `hash` in `table`, if present.
+pub(crate) fn blob_len(conn: &Connection, table: &str, hash: &[u8; 32]) -> Result<Option<u64>> {
+    let mut stmt = conn.prepare_cached(&format!("SELECT size FROM {table} WHERE hash = ?"))?;
+    Ok(stmt
+        .query_row([hash.as_slice()], |row| row.get::<_, i64>(0))
+        .optional()?
+        .map(|v| v as u64))
+}
+
+/// Ranged read of a blob in `table` using SQLite incremental blob I/O.
+pub(crate) fn blob_read_at(
+    conn: &Connection,
+    table: &str,
+    hash: &[u8; 32],
+    offset: u64,
+    buf: &mut [u8],
+) -> Result<Option<usize>> {
+    let rowid: Option<i64> = {
+        let mut stmt = conn.prepare_cached(&format!("SELECT rowid FROM {table} WHERE hash = ?"))?;
+        stmt.query_row([hash.as_slice()], |row| row.get(0))
+            .optional()?
+    };
+    let Some(rowid) = rowid else {
+        return Ok(None);
+    };
+    let blob = conn.blob_open(rusqlite::DatabaseName::Main, table, "data", rowid, true)?;
+    let len = blob.len() as u64;
+    if offset >= len {
+        return Ok(Some(0));
+    }
+    let n = std::cmp::min(buf.len() as u64, len - offset) as usize;
+    blob.read_at_exact(&mut buf[..n], offset as usize)?;
+    Ok(Some(n))
+}
+
+/// Insert `size` bytes from `reader` as the blob `hash` in `table`, chunk by chunk, unless a blob
+/// with that hash already exists. `with_created_at` selects the shared-store layout.
+pub(crate) fn blob_put_streaming(
+    conn: &Connection,
+    table: &str,
+    hash: &[u8; 32],
+    reader: &mut dyn std::io::Read,
+    size: u64,
+    with_created_at: bool,
+) -> Result<()> {
+    if blob_len(conn, table, hash)?.is_some() {
+        return Ok(());
+    }
+    if size > i32::MAX as u64 {
+        return Err(VfsError::InvalidInput(format!(
+            "file of {size} bytes exceeds the 2 GiB per-file limit of the SQLite blob store"
+        )));
+    }
+    conn.execute_batch("SAVEPOINT blob_put")?;
+    let result = (|| -> Result<()> {
+        if with_created_at {
+            conn.execute(
+                &format!(
+                    "INSERT INTO {table} (hash, data, size, created_at) VALUES (?, zeroblob(?), ?, ?)"
+                ),
+                params![hash.as_slice(), size as i64, size as i64, Utc::now().timestamp()],
+            )?;
+        } else {
+            conn.execute(
+                &format!("INSERT INTO {table} (hash, data, size) VALUES (?, zeroblob(?), ?)"),
+                params![hash.as_slice(), size as i64, size as i64],
+            )?;
+        }
+        let rowid = conn.last_insert_rowid();
+        let mut blob = conn.blob_open(rusqlite::DatabaseName::Main, table, "data", rowid, false)?;
+        let mut buf = vec![0u8; BLOB_CHUNK.min(size as usize).max(1)];
+        let mut written = 0u64;
+        while written < size {
+            let want = std::cmp::min(buf.len() as u64, size - written) as usize;
+            reader.read_exact(&mut buf[..want])?;
+            blob.write_at(&buf[..want], written as usize)?;
+            written += want as u64;
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            conn.execute_batch("RELEASE blob_put")?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK TO blob_put; RELEASE blob_put");
+            Err(e)
+        }
+    }
+}
+
+/// SHA-256 of everything `reader` yields, with its length, in bounded memory.
+pub(crate) fn hash_reader(reader: &mut dyn std::io::Read) -> Result<([u8; 32], u64)> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((hasher.finalize().into(), total))
 }

@@ -11,6 +11,8 @@ pub enum FileType {
     File = 0,
     /// Directory.
     Directory = 1,
+    /// Symbolic link (target in [`FileEntry::link_target`]).
+    Symlink = 2,
 }
 
 impl FileType {
@@ -19,6 +21,7 @@ impl FileType {
         match val {
             0 => Some(FileType::File),
             1 => Some(FileType::Directory),
+            2 => Some(FileType::Symlink),
             _ => None,
         }
     }
@@ -37,7 +40,28 @@ impl FileType {
     pub fn is_file(self) -> bool {
         matches!(self, FileType::File)
     }
+
+    /// Check if this is a symbolic link.
+    pub fn is_symlink(self) -> bool {
+        matches!(self, FileType::Symlink)
+    }
+
+    /// Human-readable name ("file", "directory", "symlink").
+    pub fn label(self) -> &'static str {
+        match self {
+            FileType::File => "file",
+            FileType::Directory => "directory",
+            FileType::Symlink => "symlink",
+        }
+    }
 }
+
+/// Default permission bits for a new regular file.
+pub const DEFAULT_FILE_MODE: u32 = 0o644;
+/// Default permission bits for a new directory.
+pub const DEFAULT_DIR_MODE: u32 = 0o755;
+/// Permission bits reported for symbolic links.
+pub const SYMLINK_MODE: u32 = 0o777;
 
 /// Metadata for a file or directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,11 +80,66 @@ pub struct FileEntry {
     pub size: u64,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
-    /// Last modification timestamp.
+    /// Last modification timestamp (nanosecond precision on SQLite vaults).
     pub modified_at: DateTime<Utc>,
+    /// Permission bits (`0o7777`), or 0 for the type default (0644 files, 0755 dirs).
+    #[serde(default)]
+    pub mode: u32,
+    /// Owner, or `None` for "whoever mounts the vault".
+    #[serde(default)]
+    pub uid: Option<u32>,
+    /// Group, or `None` for "the mounting user's group".
+    #[serde(default)]
+    pub gid: Option<u32>,
+    /// Last status change (`ctime`); `None` means `modified_at`.
+    #[serde(default)]
+    pub changed_at: Option<DateTime<Utc>>,
+    /// Last access (`atime`); `None` means `modified_at`.
+    #[serde(default)]
+    pub accessed_at: Option<DateTime<Utc>>,
+    /// Hard-link group (the inode number shared by every name of the file); 0 means `id`.
+    #[serde(default)]
+    pub ino: i64,
+    /// Target of a symbolic link.
+    #[serde(default)]
+    pub link_target: Option<String>,
 }
 
 impl FileEntry {
+    /// Effective permission bits.
+    pub fn perm(&self) -> u32 {
+        match self.file_type {
+            FileType::Symlink => SYMLINK_MODE,
+            _ if self.mode != 0 => self.mode & 0o7777,
+            FileType::Directory => DEFAULT_DIR_MODE,
+            FileType::File => DEFAULT_FILE_MODE,
+        }
+    }
+
+    /// Inode number: the hard-link group, or the entry id.
+    pub fn inode(&self) -> i64 {
+        if self.ino != 0 {
+            self.ino
+        } else {
+            self.id
+        }
+    }
+
+    /// Status-change time.
+    pub fn ctime(&self) -> DateTime<Utc> {
+        self.changed_at.unwrap_or(self.modified_at)
+    }
+
+    /// Access time.
+    pub fn atime(&self) -> DateTime<Utc> {
+        self.accessed_at.unwrap_or(self.modified_at)
+    }
+
+    /// Check if this is a symbolic link.
+    pub fn is_symlink(&self) -> bool {
+        self.file_type.is_symlink()
+    }
+
     /// Create a new file entry.
     pub fn new_file(
         id: i64,
@@ -79,6 +158,28 @@ impl FileEntry {
             size,
             created_at: now,
             modified_at: now,
+            ..Self::blank()
+        }
+    }
+
+    /// An entry with every field zeroed or defaulted (a base for struct-update syntax).
+    pub fn blank() -> Self {
+        Self {
+            id: 0,
+            parent_id: None,
+            name: String::new(),
+            file_type: FileType::File,
+            content_hash: None,
+            size: 0,
+            created_at: DateTime::<Utc>::default(),
+            modified_at: DateTime::<Utc>::default(),
+            mode: 0,
+            uid: None,
+            gid: None,
+            changed_at: None,
+            accessed_at: None,
+            ino: 0,
+            link_target: None,
         }
     }
 
@@ -94,6 +195,7 @@ impl FileEntry {
             size: 0,
             created_at: now,
             modified_at: now,
+            ..Self::blank()
         }
     }
 
