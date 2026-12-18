@@ -695,7 +695,7 @@ impl Filesystem for VfsFilesystem {
         name: &OsStr,
         newparent: u64,
         newname: &OsStr,
-        _flags: u32,
+        flags: u32,
         reply: ReplyEmpty,
     ) {
         if self.readonly {
@@ -738,11 +738,32 @@ impl Filesystem for VfsFilesystem {
         let old_path = Self::child_path(&parent_path, name);
         let new_path = Self::child_path(&newparent_path, newname);
 
+        // Linux renameat2 flags: RENAME_EXCHANGE / RENAME_WHITEOUT are not supported;
+        // RENAME_NOREPLACE is.
+        #[cfg(target_os = "linux")]
+        {
+            if flags & !libc::RENAME_NOREPLACE != 0 {
+                reply.error(libc::EINVAL);
+                return;
+            }
+            if flags & libc::RENAME_NOREPLACE != 0 && self.fs.get_entry(&new_path).is_ok() {
+                reply.error(libc::EEXIST);
+                return;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = flags;
+
         // Get old inode
         let old_ino = self.fs.get_entry(&old_path).ok().map(|e| e.id as u64);
 
-        match self.fs.move_entry(&old_path, &new_path) {
-            Ok(()) => {
+        // rename(2) replaces an existing destination (git's index.lock -> index, editors'
+        // atomic saves); `move_entry` has `mv` semantics and would fail with EEXIST.
+        match self.fs.rename_replace(&old_path, &new_path) {
+            Ok(replaced) => {
+                if let Some(ino) = replaced {
+                    self.uncache_path(ino as u64);
+                }
                 // Update path cache
                 if let Some(ino) = old_ino {
                     self.uncache_path(ino);

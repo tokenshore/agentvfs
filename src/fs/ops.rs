@@ -351,6 +351,46 @@ impl FileSystem {
         Ok(())
     }
 
+    /// Rename with rename(2) semantics, for the FUSE layer.
+    ///
+    /// Unlike [`move_entry`](Self::move_entry) (which has `mv` semantics: refuse an existing
+    /// file, move *into* an existing directory), an existing destination is replaced: a file by a
+    /// file, an empty directory by a directory. Git (`index.lock` -> `index`), editors and package
+    /// managers rely on this for atomic saves. Returns the id of the replaced entry, if any, so the
+    /// caller can drop cached state for it.
+    pub fn rename_replace(&self, src: &str, dst: &str) -> Result<Option<i64>> {
+        let src_normalized = path::normalize(src)?;
+        let dst_normalized = path::normalize(dst)?;
+        if src_normalized == dst_normalized {
+            return Ok(None);
+        }
+
+        let src_entry = self.backend.get_entry_by_path(&src_normalized)?;
+        let replaced = match self.backend.get_entry_by_path(&dst_normalized) {
+            Ok(dst_entry) => {
+                if dst_entry.id == src_entry.id {
+                    return Ok(None);
+                }
+                match (src_entry.is_dir(), dst_entry.is_dir()) {
+                    (false, true) => {
+                        return Err(VfsError::NotAFile(PathBuf::from(&dst_normalized)))
+                    }
+                    (true, false) => {
+                        return Err(VfsError::NotADirectory(PathBuf::from(&dst_normalized)));
+                    }
+                    // Directory over directory: only an empty one may be replaced (checked by remove).
+                    _ => self.remove(&dst_normalized, false)?,
+                }
+                Some(dst_entry.id)
+            }
+            Err(VfsError::NotFound(_)) => None,
+            Err(e) => return Err(e),
+        };
+
+        self.move_entry(&src_normalized, &dst_normalized)?;
+        Ok(replaced)
+    }
+
     /// Move/rename a file or directory.
     pub fn move_entry(&self, src: &str, dst: &str) -> Result<()> {
         let src_normalized = path::normalize(src)?;
@@ -580,5 +620,52 @@ mod tests {
         fs.write_file("/docs/file.txt", &[0xff, 0xfe, 0xfd])
             .unwrap();
         assert!(backend.search_content("hello", 10).unwrap().is_empty());
+    }
+
+    fn new_fs() -> (tempfile::TempDir, FileSystem) {
+        let dir = tempdir().unwrap();
+        let backend =
+            Arc::new(VaultBackend::open(&dir.path().join("t.avfs"), BackendType::Sqlite).unwrap());
+        (dir, FileSystem::new(backend))
+    }
+
+    #[test]
+    fn rename_replace_overwrites_existing_file() {
+        let (_dir, fs) = new_fs();
+        fs.write_file("/index.lock", b"new").unwrap();
+        fs.write_file("/index", b"old").unwrap();
+        let old_id = fs.get_entry("/index").unwrap().id;
+
+        assert_eq!(
+            fs.rename_replace("/index.lock", "/index").unwrap(),
+            Some(old_id)
+        );
+        assert_eq!(fs.read_file("/index").unwrap(), b"new");
+        assert!(fs.get_entry("/index.lock").is_err());
+    }
+
+    #[test]
+    fn rename_replace_follows_rename2_rules_for_directories() {
+        let (_dir, fs) = new_fs();
+        fs.create_dir("/a").unwrap();
+        fs.write_file("/a/f", b"x").unwrap();
+        fs.create_dir("/empty").unwrap();
+        fs.create_dir("/full").unwrap();
+        fs.write_file("/full/g", b"y").unwrap();
+        fs.write_file("/file", b"z").unwrap();
+
+        // dir over non-empty dir, file over dir, dir over file: all refused
+        assert!(fs.rename_replace("/a", "/full").is_err());
+        assert!(fs.rename_replace("/file", "/empty").is_err());
+        assert!(fs.rename_replace("/a", "/file").is_err());
+
+        // dir over empty dir replaces it (not "move into", as `mv` would)
+        fs.rename_replace("/a", "/empty").unwrap();
+        assert_eq!(fs.read_file("/empty/f").unwrap(), b"x");
+        assert!(fs.get_entry("/a").is_err());
+
+        // missing destination is a plain rename
+        assert_eq!(fs.rename_replace("/file", "/file2").unwrap(), None);
+        assert_eq!(fs.read_file("/file2").unwrap(), b"z");
     }
 }
