@@ -8,6 +8,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- FUSE mounts behave like a local POSIX filesystem for development tools:
+  - symlinks (`symlink`, `readlink`) and hard links (`link`, real `nlink`, shared inode)
+  - permission bits stored and enforced (`chmod`, exec bits, `create`/`mkdir` modes); `chown`
+    stored; files default to the mounting user
+  - nanosecond `mtime`/`ctime`/`atime`, settable with `utimensat`
+  - `ftruncate` + shared `mmap` writes, sizes of open files visible to `stat`, `fallocate`
+  - FIFOs and Unix sockets (`mkfifo`, `bind`)
+  - files stay readable and writable through open handles after `unlink` or `rename`
+  - stable inode numbers (never reused), `readdirplus`, negative lookup caching, attribute and
+    entry caching with prompt invalidation when another process changes the vault
+- `avfs mount` daemonises by default (`--foreground` to stay attached), records a pidfile under
+  `~/.avfs/run/`, logs to `~/.avfs/logs/`, and exits when the mount goes away; `avfs unmount`
+  waits for pending writes to be saved
+- `avfs mount --scratch PATH`: serve build output or caches (`target`, `node_modules/.cache`)
+  from a per-vault directory on local disk, outside the versioned store
+- `avfs mount` options `--cache-ttl`, `--negative-ttl`, `--writeback-cache`, `--history`,
+  `--pidfile`
+- `avfs import`: keeps modes, nanosecond mtimes, symlinks and hard links; `--exclude`,
+  `--gitignore`, `--include`, `--delete`, `--checksum`; incremental re-import (skips files whose
+  size, mtime and mode are unchanged)
+- `avfs vault delete` reclaims shared blobs only the deleted vault used (`--no-gc` to skip),
+  removes its scratch directory, and refuses to delete a mounted vault
+- `tests/fuse_test.rs`: POSIX behaviour of real FUSE mounts (skipped without `/dev/fuse`)
 - `scripts/bench-agents-vs-worktrees.sh`: per-agent checkout benchmark against git worktrees, fuse-overlayfs and `cp -a` on real repos ([results](docs/benchmarks/agents-vs-worktrees.md))
 - LMDB storage backend with Tantivy full-text search (optional feature: `lmdb-backend`)
 - Sled storage backend with Tantivy full-text search (optional feature: `sled-backend`)
@@ -21,9 +44,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `CONTRIBUTING.md` with contribution guidelines
 
 ### Fixed
+- Reads through a mount are ranged: large files are no longer re-read in full for every
+  `read()` (64 MiB cold sequential read: 20 MiB/s -> ~480 MiB/s)
+- Writes stream to a temp file and into the store in bounded chunks instead of buffering whole
+  files in memory
+- `readdirplus` no longer hands the kernel stale sizes for files written after the directory was
+  opened (parallel `rustc` builds failed with "failed to map object file")
 - FUSE `rename` now replaces an existing destination (rename(2) semantics) instead of failing with `EEXIST`, so `git commit`, `git config` and editors' atomic saves work inside a mount; honours `RENAME_NOREPLACE`
 
 ### Changed
+- SQLite schema v6 (migrated automatically): stable file ids double as inode numbers; new
+  columns for mode, owner, nanosecond times, hard-link inode and symlink target
+- Mount writes are grouped into short transactions (committed every 5 ms and on `fsync`), and a
+  file's history version is no longer recorded on every save unless `--history` is given
+- A mount's new content goes to the vault's own blob table, not the shared `blobs.avfs`, so many
+  agents can write at once without contending for one SQLite writer
 - Updated documentation for new backend support
 - Improved error handling with Sled, LMDB, and Tantivy error types
 - Enhanced install.sh with feature selection and quiet mode

@@ -186,6 +186,36 @@ Work:
 - [ ] better diff integration for top-level command runs
 - [x] execution duration and exit metadata in structured output
 
+### 6. Per-Agent Checkouts That Real Toolchains Accept
+
+Goal:
+
+- a mounted fork is a drop-in replacement for a git worktree for coding agents: installs,
+  builds, git and search all work, at fork-level cost
+
+Done:
+
+- [x] symlinks, hard links with real `nlink`, permission bits, nanosecond times, `utimensat`
+- [x] `ftruncate` + shared `mmap`, sizes of open files, FIFOs and sockets
+- [x] ranged reads and a per-inode read cache; bounded-memory streaming writes
+- [x] stable inode numbers, `readdirplus`, attribute/entry/negative caching with invalidation
+- [x] group-committed metadata writes; per-vault private blob table so agents do not contend
+- [x] import keeps modes, mtimes and links; `--exclude`/`--gitignore`/`--include`; incremental
+- [x] daemonised `mount`, pidfile, exit on unmount, `unmount` waits for the daemon
+- [x] `--scratch` paths for build output outside the versioned store
+- [x] shared blob GC on `vault delete`
+- [x] FUSE integration tests; pjdfstest subset matches ext4 (non-root)
+
+Next:
+
+- [ ] multi-threaded request handling (the FUSE loop is single-threaded; parallel builds wait on it)
+- [ ] chunked blob storage, so large files need no read cache and dedupe partially
+- [ ] copy-on-write fork of the vault file on btrfs/XFS (`vault fork` copies it on ext4)
+- [ ] extended attributes and `copy_file_range`
+- [ ] inotify events for changes made to the vault by other processes (needs kernel support
+      for FUSE notifications; today watchers must poll for those)
+- [ ] `ts spawn` integration: warm base vault per repo, fork + mount per agent
+
 ## Medium-Term Work
 
 ### Storage and Runtime

@@ -1,0 +1,18 @@
+date: 2026-12-18T13:28:38Z
+cpu: 12th Gen Intel(R) Core(TM) i9-12950HX (24 threads)
+ram: 62 GiB
+kernel: 7.0.0-44-generic
+fs: ext4 rw,relatime
+git: git version 2.53.0
+node: v26.7.0 npm: 11.19.0
+rustc: rustc 1.97.1 (8bab26f4f 2026-07-14)
+cargo: cargo 1.97.1 (c980f4866 2026-06-30)
+sccache: not installed
+hyperfine: not installed
+ripgrep: ripgrep 15.1.0-cursor5 (rev c3e3c2f7ec)
+fuse-overlayfs: fuse-overlayfs: version 1.13-dev
+fusermount3: fusermount3 version: 3.18.2
+agentvfs: e085295 (avfs 0.1.8) plus the rename(2) fix on branch bench/agents-vs-worktrees, built --release --features fuse
+js repo: <local>/console-tokenshore-dev @ 83d9a68 (57 tracked files)
+rs repo: <local>/api-tokenshore-dev @ f8bacf2 (164 tracked files)
+reps: 3  methods: wt-cold,wt-shared,wt-sparse,avfs,overlay,cp

@@ -123,6 +123,37 @@ result = avfs.proxy_exec("cargo", "test")
 
 See the [full documentation](https://docs.neullabs.com/agentvfs) for more integration patterns.
 
+## Per-Agent Checkouts
+
+A mounted fork is a full working copy that development tools accept: symlinks
+(`node_modules/.bin`), hard links, exec bits, nanosecond timestamps, `mmap`, `rename` over
+existing files, FIFOs and sockets. `git`, `npm ci`, `npm run`, `cargo build` with `target/` inside
+the mount and editors' atomic saves all work. Each agent gets its own `.git`, unlike worktrees.
+
+```bash
+# once per repo: a warm base vault (sources + installed dependencies; modes, mtimes, links kept)
+avfs vault create --shared-blob app-base
+avfs --vault app-base import -r --gitignore --include node_modules ~/src/app /
+
+# per agent: fork (milliseconds, a few MiB) and mount (returns when ready)
+avfs vault fork app-base agent-7
+avfs mount --scratch node_modules/.cache agent-7 ~/agents/agent-7
+cd ~/agents/agent-7 && npm run build && git switch -c agent-7/fix
+
+# checkpoint before a risky step, roll back if it goes wrong
+avfs --vault agent-7 checkpoint save before-upgrade
+avfs --vault agent-7 checkpoint restore before-upgrade
+
+# done
+avfs unmount ~/agents/agent-7 && avfs vault delete -y agent-7
+```
+
+Refresh the base later with the same `import` plus `--delete`; unchanged files are skipped.
+`--scratch PATH` keeps build output and caches (`target`, `.next`, `node_modules/.cache`) on local
+disk outside the versioned store. File watchers see every change made through the mount; changes
+written to the vault by other processes need a polling watcher. See the
+[mount reference](docs/commands.md#mount---mount-vault-as-real-directory).
+
 ## How It Works
 
 1. **Agent requests a command** → `avfs proxy exec -- cargo build`
@@ -160,7 +191,7 @@ Run `avfs --help` for the full command reference, or see the [command documentat
 
 See [BENCHMARKS.md](BENCHMARKS.md) for detailed performance data across SQLite, Sled, and LMDB backends—including single-vault throughput, concurrent agent workloads, and multi-vault scale tests.
 
-For a comparison against git worktrees, fuse-overlayfs and `cp -a` on real npm and Cargo projects, see [docs/benchmarks/agents-vs-worktrees.md](docs/benchmarks/agents-vs-worktrees.md). It covers per-agent create time, disk, builds, search and isolation, plus the known FUSE gaps.
+For a comparison against git worktrees, fuse-overlayfs and `cp -a` on real npm and Cargo projects, see [docs/benchmarks/agents-vs-worktrees.md](docs/benchmarks/agents-vs-worktrees.md). It covers per-agent create time, disk, builds, search and isolation. A JS agent forked from a warm base vault is ready (dependencies installed, first build done) in 2.0 s at about 8 MiB, against 4.1 s and 265 MiB for a git worktree with a shared npm cache. A Rust agent that inherits a warm `target/` is ready in 0.27 s.
 
 Highlights (SQLite on Apple M3 Pro):
 - **Reads:** 109 MiB/s (1 KB) → 4.5 GiB/s (1 MB)

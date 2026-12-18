@@ -25,9 +25,18 @@ fork-and-mount with git worktrees (cold, shared caches, sparse), fuse-overlayfs 
 real Astro/npm project and a real Cargo workspace. It measures create time, disk, first and
 incremental builds, the agent search workload and isolation, and probes FUSE correctness.
 
-The script is `scripts/bench-agents-vs-worktrees.sh`. The headline result: an agentvfs fork costs
-about 40 ms and 1–10 MiB per agent, and isolates `.git` as well. Builds inside the mount, however,
-are 4–5× slower or fail outright: there are no symlinks, file modes or shared mmap.
+The script is `scripts/bench-agents-vs-worktrees.sh`. Headline results, after the `agent-ready`
+fixes (symlinks, hard links, modes, nanosecond times, mmap, ranged reads, streaming writes):
+
+| per extra agent | worktree + shared caches | agentvfs fork + mount | fuse-overlayfs |
+|---|---|---|---|
+| JS (npm) ready: create + install + build | 4.1 s, 265 MiB | **2.0 s, 8 MiB** (before: 7.2 s, build only with a workaround) | 2.0 s, 2 MiB |
+| Rust ready, warm `target/` inherited | 2.7 s (shared target) | **0.27 s, 1.6 MiB** (before: impossible, `target/` could not live in the mount) | 0.26 s, ~0 MiB |
+| Rust edit + rebuild | 0.66 s | 2.97 s with `target/` in the mount; 1.15 s with `target/` on local disk | 2.63 s |
+
+Every agentvfs correctness probe passes (`npm ci` and `cargo build` inside the mount, git, mmap,
+symlinks, exec bits), and agents writing at once in separate forks do not contend. Small-file
+write bursts are still about 10 times slower than ext4.
 
 ---
 
