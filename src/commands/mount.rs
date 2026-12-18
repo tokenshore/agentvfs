@@ -41,7 +41,7 @@ pub struct MountArgs {
     #[arg(long)]
     pub allow_other: bool,
 
-    /// Write the daemon's pid here (default: ~/.avfs/run/<mountpoint>.json)
+    /// Write the daemon's pid here (default: $AVFS_HOME/run/MOUNTPOINT.json, $AVFS_HOME defaults to ~/.avfs)
     #[arg(long)]
     pub pidfile: Option<PathBuf>,
 
