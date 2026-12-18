@@ -69,6 +69,11 @@ pub struct MountArgs {
     #[arg(long = "scratch", value_name = "PATH")]
     pub scratch: Vec<String>,
 
+    /// FUSE request loops serving the mount (default 1, or $AVFS_THREADS). More threads let
+    /// parallel readers overlap, but add a thread hand-off to every request
+    #[arg(long, default_value_t = 0)]
+    pub threads: usize,
+
     /// Internal: this process is the background daemon
     #[arg(long, hide = true)]
     pub daemon_child: bool,
@@ -143,6 +148,7 @@ pub fn run(args: MountArgs, output: &Output) -> Result<()> {
         writeback_cache: args.writeback_cache,
         spill_dir: config.base_dir().join("spill"),
         scratch_root: Some(scratch_root(&config, &args.vault)),
+        threads: args.threads,
     };
 
     let record = MountRecord {
@@ -226,6 +232,9 @@ fn spawn_daemon(
     }
     for s in &args.scratch {
         cmd.arg("--scratch").arg(s);
+    }
+    if args.threads > 0 {
+        cmd.arg("--threads").arg(args.threads.to_string());
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())

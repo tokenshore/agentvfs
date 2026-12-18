@@ -6,5 +6,8 @@
 mod attr;
 mod filesystem;
 pub mod util;
+mod workers;
 
-pub use filesystem::{KernelCacheTracker, MountConfig, VfsFilesystem, SCRATCH_PREFIX};
+pub use filesystem::{
+    KernelCacheTracker, MountConfig, VfsFilesystem, SCRATCH_PREFIX, SPILL_MEM_MAX,
+};

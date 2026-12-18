@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use fuser::{BackgroundSession, MountOption, Notifier, Session};
+use fuser::{BackgroundSession, Config, INodeNo, MountOption, Notifier, Session, SessionACL};
 
 use crate::error::{Result, VfsError};
 use crate::mount::{KernelCacheTracker, MountConfig, VfsFilesystem};
@@ -84,8 +84,9 @@ impl MountSession {
     ) -> Result<Self> {
         prepare_mountpoint(&mountpoint, create_mountpoint)?;
         let tracker = Arc::new(KernelCacheTracker::default());
-        let options = mount_options(workspace_name, config.readonly, allow_other);
+        let readonly = config.readonly;
         let vfs = VfsFilesystem::new(backend.clone(), config, tracker.clone())?;
+        let options = mount_options(workspace_name, readonly, allow_other, vfs.threads());
         let session = Session::new(vfs, &mountpoint, &options)
             .map_err(|e| VfsError::Internal(format!("mount failed: {}", e)))?;
         let watcher = Watcher::start(backend, tracker, session.notifier());
@@ -120,8 +121,9 @@ impl MountSession {
         let sigset = block_termination_signals();
 
         let tracker = Arc::new(KernelCacheTracker::default());
-        let options = mount_options(workspace_name, config.readonly, allow_other);
+        let readonly = config.readonly;
         let vfs = VfsFilesystem::new(backend.clone(), config, tracker.clone())?;
+        let options = mount_options(workspace_name, readonly, allow_other, vfs.threads());
         let mut session = Session::new(vfs, mountpoint, &options)
             .map_err(|e| VfsError::Internal(format!("mount failed: {}", e)))?;
         let watcher = Watcher::start(backend, tracker, session.notifier());
@@ -147,9 +149,8 @@ impl MountSession {
         let result = session
             .run()
             .map_err(|e| VfsError::Internal(format!("fuse session failed: {}", e)));
+        // run() has called destroy(), which saved pending writes.
         watcher.stop();
-        // Dropping the session calls destroy(), which saves pending writes.
-        drop(session);
         result
     }
 
@@ -175,7 +176,9 @@ impl MountSession {
         }
         if let Some(session) = self.session.take() {
             // Unmounts, then waits for the session thread, which saves pending writes.
-            session.join();
+            if let Err(e) = session.umount_and_join() {
+                eprintln!("avfs: unmount of {} failed: {e}", self.mountpoint.display());
+            }
         }
 
         if self.owned_mountpoint {
@@ -200,8 +203,19 @@ impl Drop for MountSession {
     }
 }
 
-/// How long a mount's batched metadata writes may stay uncommitted.
-const COMMIT_INTERVAL: Duration = Duration::from_millis(5);
+/// How long a mount's batched metadata writes may stay uncommitted. `fsync` commits at once.
+/// Longer intervals rewrite hot index pages less often (the same directory and index pages are
+/// written to the WAL once per commit), which is most of the cost of a burst of file creates.
+const COMMIT_INTERVAL: Duration = Duration::from_millis(20);
+
+/// WAL auto-checkpoint threshold of a mounted vault's main connection, in pages.
+const MOUNT_AUTOCHECKPOINT_PAGES: i64 = 32768;
+
+/// How often the vault is polled for changes made by other processes.
+const EXTERNAL_POLL: Duration = Duration::from_millis(250);
+
+/// How often the WAL is checkpointed into the vault file, from a separate connection.
+const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Commits the mount's batched writes, and polls the vault for changes made by other processes
 /// to invalidate kernel caches.
@@ -222,18 +236,30 @@ impl Watcher {
             let Some(db) = backend.as_sqlite() else {
                 return;
             };
+            // Checkpoints run here, on their own connection, not inside a commit on the
+            // connection every request needs; the high threshold is only a safety net.
+            if let Err(e) = db.set_wal_autocheckpoint(MOUNT_AUTOCHECKPOINT_PAGES) {
+                eprintln!("avfs: {e}");
+            }
             let mut last = db.data_version().ok();
-            let mut tick = 0u32;
+            let mut last_poll = Instant::now();
+            let mut last_checkpoint = Instant::now();
             while !stop_flag.load(Ordering::Relaxed) {
-                // Commit the mount's batched writes a few milliseconds after they happen.
+                // Commit the mount's batched writes shortly after they happen.
                 std::thread::sleep(COMMIT_INTERVAL);
                 if let Err(e) = db.commit_batch() {
                     eprintln!("avfs: commit failed: {e}");
                 }
-                tick += 1;
-                if !tick.is_multiple_of(50) {
+                if last_checkpoint.elapsed() >= CHECKPOINT_INTERVAL {
+                    last_checkpoint = Instant::now();
+                    if let Err(e) = db.checkpoint_passive() {
+                        eprintln!("avfs: checkpoint failed: {e}");
+                    }
+                }
+                if last_poll.elapsed() < EXTERNAL_POLL {
                     continue;
                 }
+                last_poll = Instant::now();
                 let now = db.data_version().ok();
                 if now == last {
                     continue;
@@ -242,11 +268,11 @@ impl Watcher {
                 tracker.external_epoch.fetch_add(1, Ordering::Relaxed);
                 let names: Vec<_> = tracker.names.lock().unwrap().drain().collect();
                 for (parent, name) in names {
-                    let _ = notifier.inval_entry(parent, &name);
+                    let _ = notifier.inval_entry(INodeNo(parent), &name);
                 }
                 let inodes: Vec<_> = tracker.inodes.lock().unwrap().iter().copied().collect();
                 for ino in inodes {
-                    let _ = notifier.inval_inode(ino, 0, 0);
+                    let _ = notifier.inval_inode(INodeNo(ino), 0, 0);
                 }
             }
         });
@@ -289,7 +315,14 @@ pub fn default_spill_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
-fn mount_options(workspace_name: &str, readonly: bool, allow_other: bool) -> Vec<MountOption> {
+/// Session configuration: mount options, and `threads` request loops, each with its own
+/// cloned `/dev/fuse` descriptor so the kernel hands requests to them in parallel.
+fn mount_options(
+    workspace_name: &str,
+    readonly: bool,
+    allow_other: bool,
+    threads: usize,
+) -> Config {
     let mut options = vec![
         MountOption::FSName(format!("avfs:{}", workspace_name)),
         MountOption::Subtype("avfs".to_string()),
@@ -303,11 +336,16 @@ fn mount_options(workspace_name: &str, readonly: bool, allow_other: bool) -> Vec
         options.push(MountOption::RO);
     }
 
-    if allow_other {
-        options.push(MountOption::AllowOther);
-    }
-
-    options
+    let mut config = Config::default();
+    config.mount_options = options;
+    config.acl = if allow_other {
+        SessionACL::All
+    } else {
+        SessionACL::Owner
+    };
+    config.n_threads = Some(threads.max(1));
+    config.clone_fd = cfg!(target_os = "linux") && threads > 1;
+    config
 }
 
 fn prepare_mountpoint(mountpoint: &Path, create: bool) -> Result<()> {

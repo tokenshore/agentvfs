@@ -29,7 +29,7 @@ pub fn entry_to_attr(
     let size = size.unwrap_or(entry.size);
     let mtime = mtime.unwrap_or_else(|| to_system_time(&entry.modified_at));
     FileAttr {
-        ino: entry.inode() as u64,
+        ino: fuser::INodeNo(entry.inode() as u64),
         size,
         blocks: size.div_ceil(512),
         atime: to_system_time(&entry.atime()),
@@ -60,7 +60,7 @@ pub fn special_kind(mode: u32) -> fuser::FileType {
 /// Attributes for a negative lookup reply (inode 0 tells the kernel to cache the miss).
 pub fn negative_attr() -> FileAttr {
     FileAttr {
-        ino: 0,
+        ino: fuser::INodeNo(0),
         size: 0,
         blocks: 0,
         atime: UNIX_EPOCH,

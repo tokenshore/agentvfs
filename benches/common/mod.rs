@@ -173,7 +173,7 @@ impl FuseTestVault {
         let db_path_clone = db_path.clone();
         let mountpoint_clone = mountpoint.clone();
 
-        // Spawn mount thread (mount2 blocks until unmount)
+        // Spawn mount thread (mount blocks until unmount)
         let mount_thread = thread::spawn(move || {
             let backend = Arc::new(
                 VaultBackend::open(&db_path_clone, backend_type).expect("failed to open vault"),
@@ -184,9 +184,10 @@ impl FuseTestVault {
                 Arc::new(agentvfs::mount::KernelCacheTracker::default()),
             )
             .expect("sqlite backend");
-            let options = vec![MountOption::FSName("bench".to_string())];
+            let mut options = fuser::Config::default();
+            options.mount_options = vec![MountOption::FSName("bench".to_string())];
             // This blocks until unmount
-            let _ = fuser::mount2(vfs_fs, &mountpoint_clone, &options);
+            let _ = fuser::mount(vfs_fs, &mountpoint_clone, &options);
         });
 
         // Wait for mount to be ready
