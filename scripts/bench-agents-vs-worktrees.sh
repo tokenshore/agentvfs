@@ -10,6 +10,10 @@
 #              (JS: shared warm npm cache; Rust: shared warm CARGO_TARGET_DIR, shared CARGO_HOME)
 #   wt-sparse  worktree with cone-mode sparse-checkout + shared caches (Rust only)
 #   avfs       agentvfs: shared-blob base vault -> `vault fork` per agent -> FUSE `mount`
+#              (JS: vault holds node_modules; Rust: sources only, CARGO_TARGET_DIR is the
+#              shared warm target outside the mount - the same setup as the first run)
+#   avfs-full  Rust only: the base vault also holds the warm target/, and cargo builds with
+#              target/ inside the agent's mount (copy-on-write per fork)
 #   overlay    fuse-overlayfs (rootless) over the warm base checkout
 #   cp         `cp -a` of the warm base checkout (upper bound)
 #
@@ -26,11 +30,9 @@
 #   --rs-sparse "DIRS"    cone sparse-checkout dirs (default: "crates/ts-store crates/ts-core migrations")
 #   --rs-sibling REL=SRC  clone SRC to REL (relative to the checkout) for out-of-repo path deps; repeatable
 #   --js-build CMD        build command (default: "npm run build")
-#   --js-build-nobin CMD  build command that does not need node_modules/.bin
-#                         (default: "node node_modules/astro/bin/astro.mjs build"; used for avfs)
 #   --js-edit FILE        file to edit for the incremental rebuild (default: src/pages/index.astro)
 #   --reps N              repetitions per method (default: 3)
-#   --methods LIST        comma list (default: wt-cold,wt-shared,wt-sparse,avfs,overlay,cp)
+#   --methods LIST        comma list (default: wt-cold,wt-shared,wt-sparse,avfs,avfs-full,overlay,cp)
 #   --avfs BIN            avfs binary built with --features fuse (default: build into the work dir)
 #   --work DIR            scratch dir; must not exist (default: mktemp -d)
 #   --out DIR             where CSV/logs go (default: ./bench-results)
@@ -56,10 +58,9 @@ RS_EDIT="crates/ts-core/src/lib.rs"
 RS_SPARSE="crates/ts-store crates/ts-core migrations"
 RS_SIBLINGS=()
 JS_BUILD="npm run build"
-JS_BUILD_NOBIN="node node_modules/astro/bin/astro.mjs build"
 JS_EDIT="src/pages/index.astro"
 REPS=3
-METHODS="wt-cold,wt-shared,wt-sparse,avfs,overlay,cp"
+METHODS="wt-cold,wt-shared,wt-sparse,avfs,avfs-full,overlay,cp"
 AVFS=""
 WORK=""
 OUT="./bench-results"
@@ -76,7 +77,6 @@ while [[ $# -gt 0 ]]; do
         --rs-sparse) RS_SPARSE="$2"; shift 2 ;;
         --rs-sibling) RS_SIBLINGS+=("$2"); shift 2 ;;
         --js-build) JS_BUILD="$2"; shift 2 ;;
-        --js-build-nobin) JS_BUILD_NOBIN="$2"; shift 2 ;;
         --js-edit) JS_EDIT="$2"; shift 2 ;;
         --reps) REPS="$2"; shift 2 ;;
         --methods) METHODS="$2"; shift 2 ;;
@@ -85,7 +85,7 @@ while [[ $# -gt 0 ]]; do
         --out) OUT="$2"; shift 2 ;;
         --no-probes) PROBES=false; shift ;;
         --min-free-gb) MIN_FREE_GB="$2"; shift 2 ;;
-        -h|--help) sed -n '2,52p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,54p' "$0"; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -128,6 +128,7 @@ cleanup() {
     if [[ -f "$MOUNTS" ]]; then
         while read -r m; do
             [[ -n "$m" ]] && mountpoint -q "$m" 2>/dev/null && fusermount3 -u "$m" 2>/dev/null
+            [[ -n "$m" ]] && mountpoint -q "$m" 2>/dev/null && fusermount3 -uz "$m" 2>/dev/null
         done < "$MOUNTS"
     fi
     sleep 0.5
@@ -190,23 +191,26 @@ wait_mounted() {
     for i in $(seq 1 500); do mountpoint -q "$1" && return 0; sleep 0.01; done
     return 1
 }
-avfs_mount() { # vault dir
-    mkdir -p "$2"
-    echo "$2" >> "$MOUNTS"
-    # `avfs mount` blocks (thread::park) and does not exit after fusermount3 -u, so keep its
-    # pid and kill it after unmounting.
-    HOME="$AVFS_HOME" "$AVFS" mount "$1" "$2" >>"$LOG" 2>&1 &
-    echo "$! $2" >> "$AVFS_PIDS"
-    wait_mounted "$2"
+avfs_mount() { # vault dir [mount options...]
+    local v="$1" d="$2" out pid; shift 2
+    mkdir -p "$d"
+    echo "$d" >> "$MOUNTS"
+    # `avfs mount` daemonises and returns once the mount is ready ("... (pid N) ...").
+    out=$(HOME="$AVFS_HOME" "$AVFS" mount "$@" "$v" "$d" 2>&1) || { echo "$out" >> "$LOG"; return 1; }
+    echo "$out" >> "$LOG"
+    pid=$(sed -n 's/.*(pid \([0-9]*\)).*/\1/p' <<<"$out")
+    [[ -n "$pid" ]] && echo "$pid $d" >> "$AVFS_PIDS"
+    mountpoint -q "$d"
 }
 unmount() {
-    mountpoint -q "$1" && fusermount3 -u "$1"
-    local i pid dir
+    mountpoint -q "$1" || return 0
+    if [[ "$(findmnt -no FSTYPE -T "$1")" == fuse.avfs ]]; then
+        HOME="$AVFS_HOME" "$AVFS" unmount "$1" >>"$LOG" 2>&1   # waits for the daemon to exit
+    else
+        fusermount3 -u "$1"
+    fi
+    local i
     for i in $(seq 1 100); do mountpoint -q "$1" || break; sleep 0.05; done
-    [[ -f "$AVFS_PIDS" ]] || return 0
-    while read -r pid dir; do
-        [[ "$dir" == "$1" ]] && kill "$pid" 2>/dev/null
-    done < "$AVFS_PIDS"
     return 0
 }
 
@@ -282,27 +286,31 @@ setup_rs() {
     rec shared_cache_kb "$(du_kb "$SHARED_TARGET")"
 }
 
-# Base vault for agentvfs: the warm checkout imported once (JS: with node_modules; Rust:
-# without target/, which cannot live inside the mount - see probes).
+# Base vaults for agentvfs: the warm checkout imported once with `import -r` (modes, mtimes,
+# symlinks and hard links kept). JS: everything, node_modules included. Rust: `rs-base` holds
+# the sources (--exclude target); `rs-warm` also holds the warm target/ (for avfs-full).
+avfs_import() { # vault [import options...]
+    local v="$1"; shift
+    avfs vault create --shared-blob "$v" >>"$LOG" 2>&1 || die "avfs vault create $v"
+    avfs --vault "$v" import -r "$@" "$BASE" / >>"$LOG" 2>&1 || die "avfs import into $v"
+}
 setup_avfs_base() {
-    local v="${KIND}-base" e name
     REPO=$KIND; METHOD=avfs; REP=0
-    avfs vault create --shared-blob "$v" >>"$LOG" 2>&1 || die "avfs vault create"
-    local t0 t1; t0=$(now)
-    for e in "$BASE"/* "$BASE"/.[!.]*; do
-        [[ -e "$e" ]] || continue
-        name="$(basename "$e")"
-        [[ "$KIND" == rs && "$name" == target ]] && continue
-        if [[ -d "$e" ]]; then
-            avfs --vault "$v" import -r "$e" "/$name" >>"$LOG" 2>&1 || die "avfs import $e"
-        elif [[ -f "$e" && ! -L "$e" ]]; then
-            avfs --vault "$v" import "$e" "/$name" >>"$LOG" 2>&1 || die "avfs import $e"
-        fi
-    done
-    t1=$(now)
-    rec base_import_s "$(awk -v a="$t0" -v b="$t1" 'BEGIN{printf "%.3f", b-a}')"
-    rec base_vault_kb "$(file_kb "$AVFS_HOME/.avfs/vaults/$v.avfs"*)"
+    if [[ "$KIND" == rs ]]; then
+        rect base_import_s avfs_import rs-base --exclude target
+    else
+        rect base_import_s avfs_import js-base
+    fi
+    rec base_vault_kb "$(file_kb "$AVFS_HOME/.avfs/vaults/${KIND}-base.avfs"*)"
     rec blobstore_kb "$(file_kb "$AVFS_HOME/.avfs/blobs.avfs"*)"
+    # Re-import with nothing changed: the incremental path (size + mtime match).
+    rect base_reimport_s avfs --vault "${KIND}-base" import -r $([[ "$KIND" == rs ]] && echo --exclude target) "$BASE" /
+    if [[ "$KIND" == rs ]] && has_method avfs-full; then
+        METHOD=avfs-full
+        rect base_import_s avfs_import rs-warm
+        rec base_vault_kb "$(file_kb "$AVFS_HOME/.avfs/vaults/rs-warm.avfs"*)"
+        rec blobstore_kb "$(file_kb "$AVFS_HOME/.avfs/blobs.avfs"*)"
+    fi
 }
 
 # ---------------------------------------------------------------- methods
@@ -322,7 +330,9 @@ create_agent() {
             git -C "$d" sparse-checkout set --cone $RS_SPARSE &&
             git -C "$d" checkout -q ;;
         avfs)
-            avfs vault fork "${KIND}-base" "$KIND-$n" && avfs_mount "$KIND-$n" "$d" ;;
+            avfs vault fork "${KIND}-base" "$KIND-$n" >>"$LOG" 2>&1 && avfs_mount "$KIND-$n" "$d" ;;
+        avfs-full)
+            avfs vault fork rs-warm "$KIND-$n" >>"$LOG" 2>&1 && avfs_mount "$KIND-$n" "$d" ;;
         overlay)
             mkdir -p "$WORK/$KIND/ovstate/$n/u" "$WORK/$KIND/ovstate/$n/w" "$d" &&
             echo "$d" >> "$MOUNTS" &&
@@ -336,7 +346,7 @@ create_agent() {
 agent_disk_kb() {
     local m="$1" n="$2" d; d="$(agent_dir "$m" "$n")"
     case "$m" in
-        avfs) file_kb "$AVFS_HOME/.avfs/vaults/$KIND-$n.avfs"* ;;
+        avfs*) file_kb "$AVFS_HOME/.avfs/vaults/$KIND-$n.avfs"* ;;
         overlay) du_kb "$WORK/$KIND/ovstate/$n" ;;
         *) du_kb "$d" "$WORK/$KIND/agent-cache/$n" ;;
     esac
@@ -346,7 +356,7 @@ destroy_agent() {
     local m="$1" n="$2" d; d="$(agent_dir "$m" "$n")"
     case "$m" in
         wt-*) git -C "$BASE" worktree remove --force "$d" >>"$LOG" 2>&1; git -C "$BASE" worktree prune ;;
-        avfs) unmount "$d"; avfs vault delete -y "$KIND-$n" >>"$LOG" 2>&1 ;;
+        avfs*) unmount "$d"; avfs vault delete -y "$KIND-$n" >>"$LOG" 2>&1 ;;
         overlay) unmount "$d"; rm -rf -- "$WORK/$KIND/ovstate/$n" ;;
     esac
     [[ -d "$d" ]] && rm -rf -- "$d"
@@ -366,9 +376,7 @@ first_build() {
                 rect install_s bash -c "cd '$d' && npm ci --no-audit --no-fund --prefer-offline --cache '$SHARED_CACHE'" ;;
             *) rec install_s 0 ;;
         esac
-        local cmd="$JS_BUILD"
-        [[ "$m" == avfs ]] && cmd="$JS_BUILD_NOBIN"
-        rect build_s bash -c "cd '$d' && $cmd"
+        rect build_s bash -c "cd '$d' && $JS_BUILD"
     else
         rec install_s 0
         rect build_s bash -c "cd '$d' && CARGO_TARGET_DIR='$(rs_target "$m" "$n")' cargo check -p '$RS_CRATE'"
@@ -378,8 +386,8 @@ first_build() {
 rs_target() {
     case "$1" in
         wt-cold) echo "$WORK/rs/agent-cache/$2/target" ;;
-        wt-shared|wt-sparse|avfs) echo "$SHARED_TARGET" ;;  # target/ cannot live inside an avfs mount
-        *) echo "$(agent_dir "$1" "$2")/target" ;;             # overlay / cp reuse the copied warm target
+        wt-shared|wt-sparse|avfs) echo "$SHARED_TARGET" ;;
+        *) echo "$(agent_dir "$1" "$2")/target" ;;  # avfs-full / overlay / cp: the inherited warm target
     esac
 }
 
@@ -387,8 +395,7 @@ edit_and_rebuild() {
     local m="$1" n="$2" r="$3" d; d="$(agent_dir "$m" "$n")"
     if [[ "$KIND" == js ]]; then
         echo "<!-- bench edit $n $r -->" >> "$d/$JS_EDIT"
-        local cmd="$JS_BUILD"; [[ "$m" == avfs ]] && cmd="$JS_BUILD_NOBIN"
-        rect incr_build_s bash -c "cd '$d' && $cmd"
+        rect incr_build_s bash -c "cd '$d' && $JS_BUILD"
     else
         printf '\n#[allow(dead_code)]\nfn bench_edit_%s() {}\n' "${n//-/_}_$r" >> "$d/$RS_EDIT"
         rect incr_build_s bash -c "cd '$d' && CARGO_TARGET_DIR='$(rs_target "$m" "$n")' cargo check -p '$RS_CRATE'"
@@ -429,7 +436,7 @@ run_method() {
         rec disk_after_build_kb "$(agent_disk_kb "$m" "$a")"
         sync; df1=$(free_kb)
         rec df_delta_two_agents_kb "$((df0 - df1))"
-        [[ "$m" == avfs ]] && rec blobstore_kb "$(file_kb "$AVFS_HOME/.avfs/blobs.avfs"*)"
+        [[ "$m" == avfs* ]] && rec blobstore_kb "$(file_kb "$AVFS_HOME/.avfs/blobs.avfs"*)"
         search_workload "$da"
         edit_and_rebuild "$m" "$a" "$r"
         rect git_diff_s bash -c "cd '$da' && git diff >/dev/null"
@@ -446,15 +453,18 @@ probes_js() {
     avfs vault fork js-base js-probe >>"$LOG" 2>&1 && avfs_mount js-probe "$d" || { probe mount FAIL ""; return; }
     local nb_base nb_avfs
     nb_base=$(ls -A "$BASE/node_modules/.bin" | wc -l); nb_avfs=$(ls -A "$d/node_modules/.bin" 2>/dev/null | wc -l)
-    probe node_modules_bin_links "$([[ $nb_avfs -eq $nb_base ]] && echo ok || echo FAIL)" "$nb_avfs of $nb_base .bin entries after import (import skips symlinks)"
-    if (cd "$d" && $JS_BUILD) >>"$LOG" 2>&1; then probe npm_run_build ok ""; else probe npm_run_build FAIL "'$JS_BUILD' cannot find the CLI because node_modules/.bin is empty"; fi
-    if ln -s README.md "$d/.probe-link" 2>>"$LOG"; then probe symlink_create ok ""; else probe symlink_create FAIL "ln -s returns EPERM (no symlink op)"; fi
-    if ln "$d/README.md" "$d/.probe-hard" 2>>"$LOG"; then probe hardlink_create ok ""; else probe hardlink_create FAIL "ln returns EPERM (no link op)"; fi
+    probe node_modules_bin_links "$([[ $nb_avfs -eq $nb_base ]] && echo ok || echo FAIL)" "$nb_avfs of $nb_base .bin entries after import"
+    if (cd "$d" && $JS_BUILD) >>"$LOG" 2>&1; then probe npm_run_build ok ""; else probe npm_run_build FAIL "'$JS_BUILD' failed"; fi
+    if ln -s README.md "$d/.probe-link" 2>>"$LOG" && [[ "$(readlink "$d/.probe-link")" == README.md ]]; then probe symlink_create ok ""; else probe symlink_create FAIL ""; fi
+    if ln "$d/README.md" "$d/.probe-hard" 2>>"$LOG" && [[ "$(stat -c %h "$d/README.md")" == 2 ]]; then probe hardlink_create ok "nlink 2"; else probe hardlink_create FAIL ""; fi
     printf '#!/bin/sh\necho hi\n' > "$d/.probe.sh"; chmod 755 "$d/.probe.sh"
     local perm; perm=$(stat -c %a "$d/.probe.sh")
-    if "$d/.probe.sh" >/dev/null 2>&1; then probe chmod_exec ok "mode $perm"; else probe chmod_exec FAIL "chmod 755 succeeds but mode stays $perm; exec gives EACCES"; fi
-    local mb ma; mb=$(stat -c %Y "$BASE/package.json"); ma=$(stat -c %Y "$d/package.json")
-    probe mtime_preserved "$([[ $mb -eq $ma ]] && echo ok || echo FAIL)" "base $mb vs mount $ma"
+    if "$d/.probe.sh" >/dev/null 2>&1; then probe chmod_exec ok "mode $perm"; else probe chmod_exec FAIL "mode $perm"; fi
+    local mb ma; mb=$(stat -c %.9Y "$BASE/package.json"); ma=$(stat -c %.9Y "$d/package.json")
+    probe mtime_preserved "$([[ $mb == "$ma" ]] && echo ok || echo FAIL)" "base $mb vs mount $ma"
+    local ns
+    ns=$(python3 -c 'import os,sys; os.utime(sys.argv[1], ns=(981173106123456789, 981173106123456789)); print(os.stat(sys.argv[1]).st_mtime_ns)' "$d/.probe.sh" 2>>"$LOG")
+    probe utimens_ns "$([[ "$ns" == 981173106123456789 ]] && echo ok || echo FAIL)" "st_mtime_ns $ns after utimensat(981173106123456789)"
     # What linkers do: ftruncate the output, then write it through a shared mapping.
     local mm
     mm=$(python3 - "$d/.probe-mmap" 2>&1 <<'EOF'
@@ -495,11 +505,23 @@ EOF
         timeit cat "$d/$big"; local ta=$T
         probe big_file_read "ext4 ${tb}s vs avfs ${ta}s" "$big ($(stat -c %s "$BASE/$big") bytes)"
     fi
+    # watchers: inotify sees writes made through this mount, not writes made by other processes
+    # to the vault (e.g. `avfs write`); those need polling.
+    local wx
+    wx=$(cd "$d" && HOME="$AVFS_HOME" timeout 5 node -e '
+        const fs=require("fs"); const cp=require("child_process"); let seen=false;
+        const w=fs.watch(".",()=>{seen=true});
+        setTimeout(()=>cp.execFileSync(process.argv[1],["--vault","js-probe","write","/.probe-external","x"],{env:process.env}),300);
+        setTimeout(()=>{w.close();console.log(seen?"seen":"not seen")},2000);' "$AVFS" 2>>"$LOG")
+    probe fs_watch_external_write "${wx:-FAIL}" "fs.watch on the mount root while another process runs avfs write into the vault"
+    probe_concurrency "$d"
     # fresh npm install inside the mount
+    timeit bash -c "cd '$BASE' && cp -a node_modules '$WORK/js/nm-backup' && npm ci --no-audit --no-fund --prefer-offline --cache '$SHARED_CACHE'"
+    local text=$T
+    rm -rf -- "$WORK/js/nm-backup"
     if timeit bash -c "cd '$d' && npm ci --no-audit --no-fund --prefer-offline --cache '$SHARED_CACHE'"; then
-        probe npm_ci_in_mount ok "${T}s"; else probe npm_ci_in_mount FAIL "${T}s; EPERM on symlink(node_modules/.bin/*); node_modules was already deleted"; fi
-    if timeit bash -c "cd '$d' && npm ci --no-audit --no-fund --prefer-offline --no-bin-links --cache '$SHARED_CACHE'"; then
-        probe npm_ci_no_bin_links_in_mount ok "${T}s"; else probe npm_ci_no_bin_links_in_mount FAIL "${T}s"; fi
+        probe npm_ci_in_mount ok "${T}s (ext4 ${text}s)"; else probe npm_ci_in_mount FAIL "${T}s"; fi
+    if timeit bash -c "cd '$d' && $JS_BUILD"; then probe build_after_npm_ci_in_mount ok "${T}s"; else probe build_after_npm_ci_in_mount FAIL ""; fi
     unmount "$d"; avfs vault delete -y js-probe >>"$LOG" 2>&1
 }
 
@@ -507,13 +529,61 @@ probes_rs() {
     local d; d="$(agent_dir avfs probe)"
     avfs vault fork rs-base rs-probe >>"$LOG" 2>&1 && avfs_mount rs-probe "$d" || { probe rs_mount FAIL ""; return; }
     local n; n=$(cd "$d" && git diff --summary | grep -c 'mode change')
-    probe exec_bits_preserved "$([[ $n -eq 0 ]] && echo ok || echo FAIL)" "git sees $n 'mode change 100755 => 100644' entries right after fork+mount"
+    probe exec_bits_preserved "$([[ $n -eq 0 ]] && echo ok || echo FAIL)" "git sees $n mode changes right after fork+mount"
+    probe git_status_clean_after_fork "$([[ -z "$(cd "$d" && git status --porcelain)" ]] && echo ok || echo FAIL)" ""
+    # cold cargo check with an empty target/ inside the mount (compiles and links build scripts)
     if timeit bash -c "cd '$d' && CARGO_TARGET_DIR='$d/target' cargo check -p '$RS_CRATE'"; then
-        probe cargo_target_in_mount ok "${T}s"
+        probe cargo_check_cold_target_in_mount ok "${T}s"
     else
-        probe cargo_target_in_mount FAIL "${T}s; $(grep -oE 'signal 7 \[Bus error\]|Permission denied|error: .{0,80}' "$LOG" | tail -1)"
+        probe cargo_check_cold_target_in_mount FAIL "${T}s; $(grep -oE 'signal 7 \[Bus error\]|Permission denied|error: .{0,80}' "$LOG" | tail -1)"
+    fi
+    # full cargo build (codegen + archives + linking) inside the mount, vs ext4
+    if timeit bash -c "cd '$d' && CARGO_TARGET_DIR='$d/target' cargo build -p '$RS_CRATE'"; then
+        local tm=$T
+        timeit bash -c "cd '$BASE' && CARGO_TARGET_DIR='$WORK/rs/ext-build' cargo build -p '$RS_CRATE'"
+        probe cargo_build_target_in_mount ok "${tm}s (ext4 ${T}s, after the same cargo check)"
+        rm -rf -- "$WORK/rs/ext-build"
+    else
+        probe cargo_build_target_in_mount FAIL "${T}s; $(grep -oE 'error: .{0,100}' "$LOG" | tail -1)"
     fi
     unmount "$d"; avfs vault delete -y rs-probe >>"$LOG" 2>&1
+    # target/ in a per-agent scratch dir outside the vault (not versioned, not in checkpoints)
+    avfs vault fork rs-base rs-probe >>"$LOG" 2>&1 && avfs_mount rs-probe "$d" --scratch target || { probe rs_scratch_mount FAIL ""; return; }
+    if timeit bash -c "cd '$d' && cargo check -p '$RS_CRATE'"; then
+        probe cargo_check_cold_scratch_target ok "${T}s; git status: '$(cd "$d" && git status --porcelain | tr '\n' ' ')'"
+    else
+        probe cargo_check_cold_scratch_target FAIL "${T}s"
+    fi
+    unmount "$d"; avfs vault delete -y rs-probe >>"$LOG" 2>&1
+}
+
+# Several agents writing at once, each in its own fork: untar the same tree into N forks in
+# parallel, against N directories on the host filesystem.
+probe_concurrency() {
+    local d="$1" n i t0 tar="$WORK/js/conc.tar" res=""
+    (cd "$BASE" && tar -cf "$tar" node_modules/astro src package.json) 2>>"$LOG" || return
+    local count; count=$(tar -tf "$tar" | wc -l)
+    for n in 1 4 8; do
+        for i in $(seq 1 "$n"); do
+            avfs vault fork js-base "js-conc$i" >>"$LOG" 2>&1 && avfs_mount "js-conc$i" "$WORK/js/conc/m$i" || { probe concurrent_writers FAIL "mount"; return; }
+            mkdir -p "$WORK/js/conc/e$i"
+        done
+        local kind dir
+        for kind in m e; do
+            t0=$(now)
+            for i in $(seq 1 "$n"); do
+                (mkdir -p "$WORK/js/conc/$kind$i/w" && tar -xf "$tar" -C "$WORK/js/conc/$kind$i/w") &
+            done
+            wait
+            res+="$kind$n=$(awk -v a="$t0" -v b="$(now)" 'BEGIN{printf "%.2f", b-a}')s "
+        done
+        for i in $(seq 1 "$n"); do
+            unmount "$WORK/js/conc/m$i"; avfs vault delete -y "js-conc$i" >>"$LOG" 2>&1
+            rm -rf -- "$WORK/js/conc/m$i" "$WORK/js/conc/e$i"
+        done
+    done
+    rm -f -- "$tar"
+    probe concurrent_writers ok "$res(m = agents in avfs forks, e = ext4 dirs; $count entries each)"
 }
 
 # ---------------------------------------------------------------- main
@@ -533,6 +603,7 @@ run_repo() {
     has_method avfs && setup_avfs_base
     for m in ${METHODS//,/ }; do
         [[ "$KIND" == js && "$m" == wt-sparse ]] && continue   # sparse is meaningless when every tracked file is needed
+        [[ "$KIND" == js && "$m" == avfs-full ]] && continue   # the JS avfs vault already holds node_modules
         run_method "$m"
     done
 }

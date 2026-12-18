@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Summarise agents-vs-worktrees.csv (from bench-agents-vs-worktrees.sh) as Markdown tables.
 
-Usage: scripts/bench-agents-vs-worktrees-report.py <agents-vs-worktrees.csv>
+Usage: scripts/bench-agents-vs-worktrees-report.py <agents-vs-worktrees.csv> [--before OLD.csv]
+
+With --before, also prints a before/after table for the agentvfs rows (`avfs` in OLD.csv against
+`avfs` and `avfs-full` in the new CSV).
 
 Each cell is the median over reps, with min-max when the spread is at least 10% of the median.
 Disk is shown in MiB; isolation cells show the value seen in every rep.
@@ -12,7 +15,7 @@ import statistics
 import sys
 from collections import defaultdict
 
-METHODS = ["wt-cold", "wt-shared", "wt-sparse", "avfs", "overlay", "cp"]
+METHODS = ["wt-cold", "wt-shared", "wt-sparse", "avfs", "avfs-full", "overlay", "cp"]
 TIME_COLS = [
     ("create_s", "create (s)"),
     ("install_s", "install (s)"),
@@ -49,7 +52,7 @@ def cell(values, scale=1.0, digits=3):
     return out
 
 
-def main(path):
+def load(path):
     data = defaultdict(lambda: defaultdict(list))
     setup = defaultdict(dict)
     with open(path) as f:
@@ -58,6 +61,31 @@ def main(path):
                 setup[row["repo"]][f'{row["method"]}.{row["metric"]}'] = row["value"]
             else:
                 data[(row["repo"], row["method"])][row["metric"]].append(row["value"])
+    return data, setup
+
+
+def before_after(old, new):
+    cols = TIME_COLS + DISK_COLS
+    for repo in ("js", "rs"):
+        rows = [("before: avfs", old.get((repo, "avfs")))]
+        rows += [(f"after: {m}", new.get((repo, m))) for m in ("avfs", "avfs-full")]
+        rows = [(label, d) for label, d in rows if d]
+        if len(rows) < 2:
+            continue
+        print(f"### {repo}: agentvfs before / after\n")
+        print("| run | " + " | ".join(h for _, h in cols) + " |")
+        print("|---" * (len(cols) + 1) + "|")
+        for label, d in rows:
+            cells = [
+                cell(d[k], 1024.0 if k.endswith("_kb") else 1.0, 1 if k.endswith("_kb") else 3)
+                for k, _ in cols
+            ]
+            print(f"| {label} | " + " | ".join(cells) + " |")
+        print()
+
+
+def main(path, before=None):
+    data, setup = load(path)
 
     for repo in ("js", "rs"):
         methods = [m for m in METHODS if (repo, m) in data]
@@ -90,7 +118,17 @@ def main(path):
         print()
 
 
+    if before:
+        before_after(load(before)[0], data)
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
+    args = sys.argv[1:]
+    before = None
+    if "--before" in args:
+        i = args.index("--before")
+        before = args[i + 1]
+        del args[i : i + 2]
+    if len(args) != 1:
         sys.exit(__doc__)
-    main(sys.argv[1])
+    main(args[0], before)
