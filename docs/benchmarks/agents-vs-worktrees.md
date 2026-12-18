@@ -41,8 +41,9 @@ seconds across runs.
   In the first run, six of them failed.
 - **Small-file writes got faster; builds and search did not change measurably.** One agent
   unpacking 1553 entries took 0.32 s (agent-ready: 0.45 s), and eight at once 0.46 s (0.56 s),
-  even on the busier machine. `npm ci` inside the mount took 1.8 times as long as on ext4,
-  against 2.2 times before. Build, rebuild and search times stayed in the same ratio to
+  even on the busier machine. `npm ci` inside the mount takes about 1.9 times as long as on
+  ext4 (1.89× in an independent re-measurement; the 1.8× and 2.2× recorded in the runs used an
+  inflated ext4 baseline, see [the correction](#correction-npm-ci-baseline)). Build, rebuild and search times stayed in the same ratio to
   fuse-overlayfs as in the agent-ready run.
 - **Multi-threaded request handling is available but off by default.** With `--threads 4`, JS
   builds and `rg -uu` were a little faster in one paired run, Rust rebuilds with `target/` in
@@ -231,11 +232,14 @@ fuse-overlayfs (or ext4 for the probes) **from the same run**. Lower is better.
 | JS `rg -uu`, ÷ overlay | — | 2.1 | 1.9 |
 | Rust `avfs-full` edit + rebuild, ÷ overlay | not possible | 1.13 | 1.08 |
 | Rust `avfs-full` `rg -uu`, ÷ overlay | not possible | 4.1 | 4.9 |
-| `npm ci` inside the mount, ÷ ext4 | failed | 2.2 (6.8 s / 3.1 s) | **1.8** (9.4 s / 5.2 s) |
+| `npm ci` inside the mount, ÷ ext4 | failed | 2.2 (6.8 s / 3.1 s)\* | 1.8 (9.4 s / 5.2 s)\*; **1.89** re-measured (4.06 s / 2.15 s) |
 | 1 agent unpacking 1553 entries (s) | — | 0.45 | **0.32** |
 | 4 / 8 agents at once, each in its own fork (s) | — | 0.45 / 0.56 | **0.28 / 0.46** |
 | 6 MiB file read, ÷ ext4 | 20 | 1.8 | 1.5 |
 | JS disk per agent after build (MiB) | 9.8 | 8.2 | 7.1 |
+
+\* The ext4 time in these runs is too high; see the
+[correction](#correction-npm-ci-baseline) below.
 
 The write-path changes behind the third column:
 
@@ -296,7 +300,7 @@ The full lists are in [`avfs-probes.csv`](agents-vs-worktrees/avfs-probes.csv),
 | `fs.watch` on a write by another process (`avfs write` into the vault) | not tested | **not seen**: see [watchers](#file-watchers) | **not seen** |
 | `git add` + `git commit` inside the mount | ok after the rename fix | ok | ok |
 | 6 MiB file read (`cat`) | 0.18 s (ext4 0.009 s) | 0.016 s (ext4 0.009 s) | 0.017 s (ext4 0.011 s) |
-| `npm ci` inside the mount | **fails** after 74 s (EPERM on `symlink`), leaving the fork broken | ok, 6.8 s (ext4 3.1 s); build afterwards 1.9 s | ok, 9.4 s (ext4 5.2 s); build afterwards 2.7 s |
+| `npm ci` inside the mount | **fails** after 74 s (EPERM on `symlink`), leaving the fork broken | ok, 6.8 s (ext4 3.1 s\*); build afterwards 1.9 s | ok, 9.4 s (ext4 5.2 s\*); build afterwards 2.7 s |
 | cold `cargo check` with an empty `target/` inside the mount | **fails** in about 1 s (`ld` SIGBUS) | ok, 21.0 s (ext4 about 18.5 s) | ok, 19.3 s (ext4 24.9 s in setup) |
 | full `cargo build` (codegen, archives, linking) with `target/` inside the mount | not possible | ok, 19.5 s (ext4 19.3 s) | ok, 19.9 s (ext4 20.8 s) |
 | cold `cargo check` with `mount --scratch target` | n/a | ok, 17.7 s; `git status` clean | ok, 20.0 s; `git status` clean |
@@ -394,12 +398,25 @@ Remaining gaps:
 - **`vault fork` copies the vault file.** Copying is cheap, because the file holds metadata
   only (1–5 MiB here), but there is no CoW clone on ext4.
 
+### Correction: npm ci baseline
+
+The `npm_ci_in_mount` probe compares `npm ci` inside the mount with `npm ci` in the base
+checkout on ext4. Until this correction the script timed the ext4 side together with a `cp -a`
+backup of `node_modules`, which made up about 20% of the ext4 time. The mount side timed only
+`npm ci`. So every ext4 figure marked \* above is too high, and the ratios built on it (2.2 and
+1.8) are too low. The probe files record only the two totals, not the copy and the install
+separately, so those ratios cannot be recomputed from the raw data.
+
+An independent verification re-measured against a clean ext4 `npm ci`: 4.06 s inside the
+mount against 2.15 s on ext4, **1.89×**. The script now makes the backup copy outside the timer,
+so future runs record `npm ci` alone on both sides.
+
 ## Where agentvfs wins and loses
 
 | agent type | verdict |
 |---|---|
 | **Edit-only / review** (read, `rg`, edit, `git diff`/`commit`, no installs or builds) | **agentvfs fits well.** Create time is about 30 ms and disk about 1–8 MiB per agent. Isolation is full, `.git` included, unlike worktrees, and checkpoints and rollback come on top. Ignore-respecting `rg` and `git` stay under 50 ms. |
-| **JS/TS build and test** (`npm run build`/`test`, occasional `npm ci`) | **agentvfs fits well now.** Ready in one build's time (2.0 s in the second run, against 4.1 s for a worktree with a shared npm cache), at 7–8 MiB instead of 265 MiB. Builds run at about overlay speed. `npm ci` inside the mount works, at about 1.8 times ext4. |
+| **JS/TS build and test** (`npm run build`/`test`, occasional `npm ci`) | **agentvfs fits well now.** Ready in one build's time (2.0 s in the second run, against 4.1 s for a worktree with a shared npm cache), at 7–8 MiB instead of 265 MiB. Builds run at about overlay speed. `npm ci` inside the mount works, at about 1.9 times ext4. |
 | **Rust, few builds** (verify a change, run tests once or twice) | **agentvfs with the warm `target/` in the base vault (`avfs-full`).** Ready in about 0.3 s and 1.6 MiB per agent, against about 2.7–2.9 s for a worktree with a shared target. |
 | **Rust, tight edit-compile loop** | **agentvfs for the sources, `target/` on local disk.** Use `--scratch target` (private, cold), or a shared warm `CARGO_TARGET_DIR` (the `avfs` row: ready in 2.1–2.5 s, 1.2–1.3 s per rebuild, ~1 MiB per agent). Worktree + shared target is still the fastest per rebuild (0.7–0.8 s). A shared target serialises concurrent cargo runs in every method. |
 | **Many files written per step** (code generators, large installs) | Works, but the mount is several times slower than ext4 on bursts of small-file creates. If that dominates, prefer a worktree or overlay. |

@@ -516,7 +516,10 @@ EOF
     probe fs_watch_external_write "${wx:-FAIL}" "fs.watch on the mount root while another process runs avfs write into the vault"
     probe_concurrency "$d"
     # fresh npm install inside the mount
-    timeit bash -c "cd '$BASE' && cp -a node_modules '$WORK/js/nm-backup' && npm ci --no-audit --no-fund --prefer-offline --cache '$SHARED_CACHE'"
+    # Time only `npm ci` on ext4, as in the mount: the backup copy of node_modules is made
+    # outside the timer (runs before this fix timed it too, inflating the ext4 baseline).
+    cp -a "$BASE/node_modules" "$WORK/js/nm-backup"
+    timeit bash -c "cd '$BASE' && npm ci --no-audit --no-fund --prefer-offline --cache '$SHARED_CACHE'"
     local text=$T
     rm -rf -- "$WORK/js/nm-backup"
     if timeit bash -c "cd '$d' && npm ci --no-audit --no-fund --prefer-offline --cache '$SHARED_CACHE'"; then

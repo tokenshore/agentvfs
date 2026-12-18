@@ -39,8 +39,14 @@ run's seconds and the third run's ratio to fuse-overlayfs in the same run:
 
 | agentvfs write path | before | agent-ready | after threading |
 |---|---|---|---|
-| `npm ci` inside the mount, ÷ ext4 | failed | 2.2× | **1.8×** |
+| `npm ci` inside the mount, ÷ ext4 | failed | 2.2×\* | 1.8×\*; **1.89× re-measured** (4.06 s / 2.15 s) |
 | 1 / 8 agents unpacking 1553 entries, each in its own fork | — | 0.45 / 0.56 s | **0.32 / 0.46 s** (ext4: 0.04 / 0.09 s) |
+
+\* Correction: in these two runs the ext4 `npm ci` baseline also timed a `cp -a` of
+`node_modules` (about 20% of it), so the ext4 time was too high and the ratio too low. The raw
+data does not record the two parts separately, so these ratios cannot be recomputed. An
+independent re-measurement against a clean ext4 `npm ci` gave 4.06 s in the mount against
+2.15 s on ext4, **1.89×**. The benchmark script now times only `npm ci` on ext4.
 
 Every agentvfs correctness probe passes (`npm ci` and `cargo build` inside the mount, git, mmap,
 symlinks, exec bits), and agents writing at once in separate forks do not contend. Small-file
