@@ -1068,10 +1068,11 @@ impl Inner {
         let _t = self.trace.span("mknod");
         readonly_check!(self, reply);
         let name = name_or_reply!(reply, name);
-        let kind = match mode & libc::S_IFMT {
-            0 | libc::S_IFREG => NodeKind::File,
+        use super::attr::{S_IFIFO, S_IFMT, S_IFREG, S_IFSOCK};
+        let kind = match mode & S_IFMT {
+            0 | S_IFREG => NodeKind::File,
             // The kernel implements FIFOs and sockets itself; the vault only records the node.
-            t @ (libc::S_IFIFO | libc::S_IFSOCK) => NodeKind::Special(t),
+            t @ (S_IFIFO | S_IFSOCK) => NodeKind::Special(t),
             // Device nodes (root only; user FUSE mounts are nodev anyway).
             _ => {
                 reply.error(Errno::from_i32(libc::EOPNOTSUPP));
@@ -1568,19 +1569,24 @@ impl Inner {
 
 impl Filesystem for VfsFilesystem {
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> std::io::Result<()> {
-        let mut wanted = InitFlags::FUSE_DO_READDIRPLUS
-            | InitFlags::FUSE_READDIRPLUS_AUTO
-            | InitFlags::FUSE_ATOMIC_O_TRUNC
-            | InitFlags::FUSE_CACHE_SYMLINKS
+        #[cfg_attr(target_os = "macos", allow(unused_mut))]
+        let mut wanted = InitFlags::FUSE_ATOMIC_O_TRUNC
             | InitFlags::FUSE_BIG_WRITES
             | InitFlags::FUSE_ASYNC_READ;
-        if self.threads > 1 {
-            // Requests are served concurrently: let the kernel send lookups and readdirs in
-            // one directory in parallel.
-            wanted |= InitFlags::FUSE_PARALLEL_DIROPS;
-        }
-        if self.inner.config.writeback_cache {
-            wanted |= InitFlags::FUSE_WRITEBACK_CACHE;
+        // macFUSE does not define these.
+        #[cfg(not(target_os = "macos"))]
+        {
+            wanted |= InitFlags::FUSE_DO_READDIRPLUS
+                | InitFlags::FUSE_READDIRPLUS_AUTO
+                | InitFlags::FUSE_CACHE_SYMLINKS;
+            if self.threads > 1 {
+                // Requests are served concurrently: let the kernel send lookups and readdirs
+                // in one directory in parallel.
+                wanted |= InitFlags::FUSE_PARALLEL_DIROPS;
+            }
+            if self.inner.config.writeback_cache {
+                wanted |= InitFlags::FUSE_WRITEBACK_CACHE;
+            }
         }
         // Ask only for what the kernel offers: an old kernel may lack some.
         let _ = config.add_capabilities(wanted & config.capabilities());

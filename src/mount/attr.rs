@@ -47,12 +47,21 @@ pub fn entry_to_attr(
     }
 }
 
+// POSIX file-type bits as `u32`, the type FUSE uses for modes. libc's constants have the
+// platform's `mode_t` type, which is `u16` on macOS.
+pub const S_IFMT: u32 = 0o170000;
+pub const S_IFSOCK: u32 = 0o140000;
+pub const S_IFREG: u32 = 0o100000;
+pub const S_IFBLK: u32 = 0o060000;
+pub const S_IFCHR: u32 = 0o020000;
+pub const S_IFIFO: u32 = 0o010000;
+
 /// FUSE file type for a [`FileType::Special`] entry, from the `S_IFMT` bits of its mode.
 pub fn special_kind(mode: u32) -> fuser::FileType {
-    match mode & libc::S_IFMT {
-        libc::S_IFSOCK => fuser::FileType::Socket,
-        libc::S_IFCHR => fuser::FileType::CharDevice,
-        libc::S_IFBLK => fuser::FileType::BlockDevice,
+    match mode & S_IFMT {
+        S_IFSOCK => fuser::FileType::Socket,
+        S_IFCHR => fuser::FileType::CharDevice,
+        S_IFBLK => fuser::FileType::BlockDevice,
         _ => fuser::FileType::NamedPipe,
     }
 }

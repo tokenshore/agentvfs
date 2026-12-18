@@ -10,6 +10,11 @@
 //!   and `--delete` removes vault entries that are gone from the source;
 //! - everything is written in large transactions, blobs before the metadata that uses them.
 
+// The fast import path is Unix-only (it reads modes, times and inode numbers); elsewhere the
+// legacy path is used and the shared walker types are unused.
+#![cfg_attr(not(unix), allow(dead_code))]
+
+#[cfg(unix)]
 use std::collections::{HashMap, HashSet};
 use std::fs;
 #[cfg(unix)]
@@ -23,8 +28,12 @@ use serde::Serialize;
 
 use crate::commands::Output;
 use crate::error::{Result, VfsError};
-use crate::fs::{FileSystem, FileType};
-use crate::storage::{ImportMeta, SqliteBackend, VaultBackend};
+use crate::fs::FileSystem;
+#[cfg(unix)]
+use crate::fs::FileType;
+use crate::storage::VaultBackend;
+#[cfg(unix)]
+use crate::storage::{ImportMeta, SqliteBackend};
 use crate::vault::VaultManager;
 
 /// Entries per import transaction.
@@ -734,6 +743,7 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    #[cfg(unix)]
     #[test]
     fn skips_symlinks_when_calculating_import_size() {
         let dir = tempdir().unwrap();

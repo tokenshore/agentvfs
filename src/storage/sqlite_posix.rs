@@ -49,9 +49,10 @@ pub enum NodeKind {
 /// entry from before modes were stored.
 fn type_marker(kind: FileType) -> u32 {
     match kind {
-        FileType::Directory => libc::S_IFDIR,
-        FileType::Symlink => libc::S_IFLNK,
-        FileType::File | FileType::Special => libc::S_IFREG,
+        // POSIX values, spelled out: libc's constants are `u16` on macOS and missing on Windows
+        FileType::Directory => 0o040000,
+        FileType::Symlink => 0o120000,
+        FileType::File | FileType::Special => 0o100000,
     }
 }
 

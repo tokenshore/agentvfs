@@ -16,6 +16,7 @@ mod lmdb;
 #[cfg(all(feature = "fuse", unix))]
 pub(crate) use blobstore::hash_reader;
 pub use blobstore::BlobStore;
+#[cfg(unix)]
 pub(crate) use sqlite::now_ns;
 pub use sqlite::{
     AttrChange, AuditEntry, GcStats, ImportMeta, NodeKind, OrphanedBlob, PruneStats, QuotaCheck,

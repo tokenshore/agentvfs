@@ -310,7 +310,6 @@ pub(crate) fn blob_copy_range(
     len: u64,
     out: &std::fs::File,
 ) -> Result<Option<u64>> {
-    use std::os::unix::fs::FileExt;
     let rowid: Option<i64> = {
         let mut stmt = conn.prepare_cached(&format!("SELECT rowid FROM {table} WHERE hash = ?"))?;
         stmt.query_row([hash.as_slice()], |row| row.get(0))
@@ -326,10 +325,41 @@ pub(crate) fn blob_copy_range(
     while pos < end {
         let n = ((end - pos) as usize).min(BLOB_CHUNK);
         blob.read_at_exact(&mut buf[..n], pos as usize)?;
-        out.write_all_at(&buf[..n], pos)?;
+        write_all_at(out, &buf[..n], pos)?;
         pos += n as u64;
     }
     Ok(Some(pos.saturating_sub(offset)))
+}
+
+/// Write all of `buf` to `out` at `pos`, without moving a shared file cursor where the platform
+/// allows it.
+fn write_all_at(out: &std::fs::File, buf: &[u8], pos: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        out.write_all_at(buf, pos)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut done = 0;
+        while done < buf.len() {
+            match out.seek_write(&buf[done..], pos + done as u64) {
+                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                Ok(n) => done += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = out;
+        f.seek(SeekFrom::Start(pos))?;
+        f.write_all(buf)
+    }
 }
 
 /// Insert `size` bytes from `reader` as the blob `hash` in `table`, chunk by chunk, unless a blob

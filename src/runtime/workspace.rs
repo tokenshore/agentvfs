@@ -324,6 +324,7 @@ fn try_clone_file_copy_on_write(source: &Path, target: &Path) -> Result<bool> {
 }
 
 #[allow(unreachable_patterns)]
+#[cfg_attr(not(unix), allow(dead_code))]
 fn clone_fallback_allowed(errno: Option<i32>) -> bool {
     matches!(
         errno,
