@@ -767,24 +767,38 @@ impl SqliteBackend {
     // ------------------------------------------------------------------ import
 
     /// Begin a long-running import transaction (see [`import_entry`](Self::import_entry)).
+    /// In shared-blob vaults the shared store gets a batch transaction too; blobs are always
+    /// committed before the metadata that references them.
     pub fn import_begin(&self) -> Result<()> {
-        self.conn.lock().unwrap().execute_batch("BEGIN IMMEDIATE")?;
+        if let Some(blobs) = &self.blobs {
+            blobs.begin_batch()?;
+        }
+        if let Err(e) = self.conn.lock().unwrap().execute_batch("BEGIN IMMEDIATE") {
+            if let Some(blobs) = &self.blobs {
+                blobs.rollback_batch();
+            }
+            return Err(e.into());
+        }
         Ok(())
     }
 
-    /// Commit the import transaction.
+    /// Commit the import transaction (blobs first).
     pub fn import_commit(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute_batch("COMMIT")?;
-        if self.is_shared() {
-            mark_fts_dirty(&conn)?;
+        if let Some(blobs) = &self.blobs {
+            blobs.commit_batch()?;
         }
+        let conn = self.conn.lock().unwrap();
+        mark_fts_dirty(&conn)?;
+        conn.execute_batch("COMMIT")?;
         Ok(())
     }
 
     /// Roll back the import transaction.
     pub fn import_rollback(&self) {
         let _ = self.conn.lock().unwrap().execute_batch("ROLLBACK");
+        if let Some(blobs) = &self.blobs {
+            blobs.rollback_batch();
+        }
     }
 
     /// Create or update `name` in directory `parent` from an imported file, keeping its mode
@@ -875,11 +889,12 @@ impl SqliteBackend {
 
     /// Within an import: make `parent/name` another name of inode `ino` (a hard link found in
     /// the source tree). Replaces whatever is at that name.
-    pub fn import_link(&self, ino: i64, parent: i64, name: &str, path: &str) -> Result<()> {
+    /// Returns whether anything changed.
+    pub fn import_link(&self, ino: i64, parent: i64, name: &str, path: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         if let Some(e) = entry_by_name(&conn, parent, name)? {
             if e.inode() == ino {
-                return Ok(());
+                return Ok(false);
             }
             Self::remove_subtree_locked(&conn, &e)?;
         }
@@ -897,7 +912,7 @@ impl SqliteBackend {
             "INSERT OR REPLACE INTO paths (path, file_id) VALUES (?, ?)",
             params![path, id],
         )?;
-        Ok(())
+        Ok(true)
     }
 
     /// Within an import: remove an entry and everything below it.

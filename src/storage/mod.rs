@@ -13,6 +13,7 @@ mod sled;
 mod lmdb;
 
 pub use blobstore::BlobStore;
+pub(crate) use sqlite::now_ns;
 pub use sqlite::{
     AttrChange, AuditEntry, GcStats, ImportMeta, NodeKind, OrphanedBlob, PruneStats, QuotaCheck,
     QuotaSettings, ReadSeek, RestoreStats, SnapshotInfo, SqliteBackend, VaultStats,

@@ -150,6 +150,24 @@ impl BlobStore {
         blob_put_streaming(&conn, "contents", hash, reader, size, true)
     }
 
+    /// Start a batch: later writes on this handle join one transaction until
+    /// [`commit_batch`](Self::commit_batch). Used by bulk import.
+    pub fn begin_batch(&self) -> Result<()> {
+        self.conn.lock().unwrap().execute_batch("BEGIN IMMEDIATE")?;
+        Ok(())
+    }
+
+    /// Commit a batch started with [`begin_batch`](Self::begin_batch).
+    pub fn commit_batch(&self) -> Result<()> {
+        self.conn.lock().unwrap().execute_batch("COMMIT")?;
+        Ok(())
+    }
+
+    /// Roll back a batch.
+    pub fn rollback_batch(&self) {
+        let _ = self.conn.lock().unwrap().execute_batch("ROLLBACK");
+    }
+
     /// Raw delete by hash slice.
     pub fn delete_raw(&self, hash: &[u8]) -> Result<()> {
         let conn = self.conn.lock().unwrap();

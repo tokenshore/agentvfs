@@ -17,6 +17,7 @@ dependencies = [
  "glob",
  "heed",
  "hex",
+ "ignore",
  "libc",
  "memory-stats",
  "mimalloc",
