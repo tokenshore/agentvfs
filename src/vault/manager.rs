@@ -241,10 +241,13 @@ impl VaultManager {
     /// references (older than a one-minute grace period, so a concurrent import is safe).
     /// Returns (blobs, bytes) reclaimed.
     pub fn delete_and_gc(&self, name: &str, gc: bool) -> Result<Option<(u64, u64)>> {
-        if let Some(mp) = self.mounted_at(name) {
+        if let Some(m) = self.mounts(name).into_iter().next() {
+            let pid = m.pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
             return Err(VfsError::InvalidInput(format!(
-                "vault '{name}' is mounted at {}; unmount it first",
-                mp.display()
+                "vault '{name}' is mounted at {}{pid}; unmount it first (avfs unmount {}, \
+                 with --lazy if the mount is stale)",
+                m.mountpoint.display(),
+                m.mountpoint.display()
             )));
         }
         let shared = self
@@ -264,30 +267,15 @@ impl VaultManager {
         Ok(None)
     }
 
-    /// Mount point of a live `avfs mount` of this vault, from the mount pidfiles.
+    /// Mounts of this vault: avfs entries in the kernel's mount table (live or stale) and
+    /// pidfiles of running mount daemons.
+    pub fn mounts(&self, name: &str) -> Vec<super::mounts::VaultMount> {
+        super::mounts::vault_mounts(self.config.base_dir(), name)
+    }
+
+    /// Mount point of a mount of this vault, if it has one (see [`VaultManager::mounts`]).
     pub fn mounted_at(&self, name: &str) -> Option<std::path::PathBuf> {
-        let dir = self.config.base_dir().join("run");
-        for entry in std::fs::read_dir(dir).ok()?.flatten() {
-            let Ok(text) = std::fs::read_to_string(entry.path()) else {
-                continue;
-            };
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
-                continue;
-            };
-            if v["vault"].as_str() != Some(name) {
-                continue;
-            }
-            let pid = v["pid"].as_u64().unwrap_or(0) as i32;
-            // SAFETY: signal 0 only checks that the process exists.
-            #[cfg(unix)]
-            let alive = pid > 0 && unsafe { libc::kill(pid, 0) } == 0;
-            #[cfg(not(unix))]
-            let alive = pid > 0;
-            if alive {
-                return v["mountpoint"].as_str().map(std::path::PathBuf::from);
-            }
-        }
-        None
+        self.mounts(name).into_iter().next().map(|m| m.mountpoint)
     }
 
     /// Fork an existing vault into a new vault.

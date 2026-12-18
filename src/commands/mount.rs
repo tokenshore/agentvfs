@@ -33,9 +33,15 @@ pub struct MountArgs {
     #[arg(short, long)]
     pub foreground: bool,
 
-    /// Mount read-only
-    #[arg(short, long)]
+    /// Mount read-only. A vault that is already mounted can be mounted again read-only.
+    #[arg(short, long, visible_alias = "read-only")]
     pub readonly: bool,
+
+    /// Allow a second writable mount of a vault that is already mounted. Unsafe: each mount
+    /// caches the vault's metadata in its own memory, so two writers can overwrite or hide
+    /// each other's changes. Prefer `--read-only` or a fork (`avfs vault fork`).
+    #[arg(long)]
+    pub allow_shared: bool,
 
     /// Allow other users to access the mount
     #[arg(long)]
@@ -104,12 +110,7 @@ pub struct MountRecord {
 
 /// Default pidfile path for a mount point.
 pub fn default_pidfile(config: &Config, mountpoint: &Path) -> PathBuf {
-    let key: String = mountpoint
-        .to_string_lossy()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    config.base_dir().join("run").join(format!("{key}.json"))
+    crate::vault::mounts::pidfile_path(config.base_dir(), mountpoint)
 }
 
 /// Per-vault scratch root.
@@ -131,6 +132,8 @@ pub fn run(args: MountArgs, output: &Output) -> Result<()> {
         .pidfile
         .clone()
         .unwrap_or_else(|| default_pidfile(&config, &mountpoint));
+
+    check_not_mounted(&config, &args, &mountpoint)?;
 
     if !args.foreground && !args.daemon_child {
         return spawn_daemon(&args, &mountpoint, &pidfile, output);
@@ -173,6 +176,10 @@ pub fn run(args: MountArgs, output: &Output) -> Result<()> {
     let vault = args.vault.clone();
     let mp_display = mountpoint.display().to_string();
     let pidfile_for_ready = pidfile.clone();
+    // Set once this process has written the pidfile: a mount that fails must not delete the
+    // pidfile of another, live mount of the same mount point.
+    let wrote_pidfile = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let wrote = wrote_pidfile.clone();
 
     let result = MountSession::mount_foreground(
         &args.vault,
@@ -185,7 +192,9 @@ pub fn run(args: MountArgs, output: &Output) -> Result<()> {
                 let _ = std::fs::create_dir_all(parent);
             }
             if let Ok(s) = serde_json::to_string(&record) {
-                let _ = std::fs::write(&pidfile_for_ready, s);
+                if std::fs::write(&pidfile_for_ready, s).is_ok() {
+                    wrote.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
             }
             if daemon {
                 // Tell the parent we are live, then detach from its pipe.
@@ -198,8 +207,90 @@ pub fn run(args: MountArgs, output: &Output) -> Result<()> {
             }
         },
     );
-    let _ = std::fs::remove_file(&pidfile);
+    if wrote_pidfile.load(std::sync::atomic::Ordering::SeqCst) {
+        remove_own_pidfile(&pidfile);
+    }
     result
+}
+
+/// Remove `pidfile` if it still records this process.
+fn remove_own_pidfile(pidfile: &Path) {
+    let ours = std::fs::read_to_string(pidfile)
+        .ok()
+        .and_then(|s| serde_json::from_str::<MountRecord>(&s).ok())
+        .is_some_and(|r| r.pid == std::process::id());
+    if ours {
+        let _ = std::fs::remove_file(pidfile);
+    }
+}
+
+/// Refuse to mount over an avfs mount, and to mount a vault that is already mounted unless
+/// the new mount is read-only or `--allow-shared` is given.
+fn check_not_mounted(config: &Config, args: &MountArgs, mountpoint: &Path) -> Result<()> {
+    use crate::vault::mounts;
+
+    let record: Option<MountRecord> = std::fs::read_to_string(default_pidfile(config, mountpoint))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .filter(|r: &MountRecord| crate::commands::unmount::process_alive(r.pid));
+    let table = mounts::avfs_mount_table()
+        .into_iter()
+        .find(|(mp, _)| mp == mountpoint);
+    // Linux has a mount table to ask; elsewhere a running daemon's pidfile is the evidence.
+    let mounted = if cfg!(target_os = "linux") {
+        table.is_some()
+    } else {
+        record.is_some()
+    };
+    if mounted {
+        let vault = record
+            .as_ref()
+            .map(|r| r.vault.clone())
+            .or_else(|| {
+                table
+                    .as_ref()
+                    .and_then(|(_, src)| mounts::vault_of_source(config.base_dir(), src))
+            })
+            .unwrap_or_else(|| "unknown".to_string());
+        let pid = record
+            .as_ref()
+            .map(|r| format!("pid {}", r.pid))
+            .unwrap_or_else(|| "daemon pid unknown".to_string());
+        let stale = table.is_some() && crate::commands::status::probe(mountpoint).is_err();
+        return Err(VfsError::InvalidInput(if stale {
+            format!(
+                "{} has a stale avfs mount (vault {vault}); clean it up with 'avfs unmount \
+                 --lazy {}' first",
+                mountpoint.display(),
+                mountpoint.display()
+            )
+        } else {
+            format!(
+                "{} is already mounted (vault {vault}, {pid}); use 'avfs unmount {}' first",
+                mountpoint.display(),
+                mountpoint.display()
+            )
+        }));
+    }
+
+    if args.readonly || args.allow_shared {
+        return Ok(());
+    }
+    if let Some(m) = mounts::vault_mounts(config.base_dir(), &args.vault)
+        .into_iter()
+        .next()
+    {
+        let pid = m.pid.map(|p| format!(", pid {p}")).unwrap_or_default();
+        return Err(VfsError::InvalidInput(format!(
+            "vault '{}' is already mounted at {}{pid}; unmount it first, mount it again with \
+             --read-only, or fork it (avfs vault fork) for a second writer. --allow-shared \
+             permits a second writable mount, which is unsafe: the mounts do not see each \
+             other's cached metadata",
+            args.vault,
+            m.mountpoint.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Start `avfs mount --daemon-child` detached, wait until it reports the mount is live.
@@ -232,6 +323,9 @@ fn spawn_daemon(
         .arg(args.negative_ttl.to_string());
     if args.readonly {
         cmd.arg("--readonly");
+    }
+    if args.allow_shared {
+        cmd.arg("--allow-shared");
     }
     if args.allow_other {
         cmd.arg("--allow-other");

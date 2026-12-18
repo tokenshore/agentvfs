@@ -51,7 +51,7 @@ struct StatusOutput {
 
 /// Ask the filesystem itself: `stat` may be answered from the kernel's attribute cache after
 /// the daemon died, `statfs` always reaches it (ENOTCONN once the connection is gone).
-fn probe(mp: &Path) -> std::io::Result<()> {
+pub(crate) fn probe(mp: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     std::fs::metadata(mp)?;
     let path = std::ffi::CString::new(mp.as_os_str().as_bytes())

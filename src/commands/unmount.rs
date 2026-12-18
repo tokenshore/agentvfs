@@ -82,20 +82,4 @@ pub fn run(args: UnmountArgs, output: &Output) -> Result<()> {
     Ok(())
 }
 
-/// Whether process `pid` exists and is not a zombie.
-pub(crate) fn process_alive(pid: u32) -> bool {
-    // SAFETY: signal 0 only checks for existence.
-    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    if rc != 0 {
-        return false;
-    }
-    // A zombie (exited, not yet reaped) counts as gone.
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .map(|s| {
-            s.rsplit(')')
-                .next()
-                .and_then(|rest| rest.split_whitespace().next())
-                != Some("Z")
-        })
-        .unwrap_or(true)
-}
+pub(crate) use crate::vault::mounts::process_alive;

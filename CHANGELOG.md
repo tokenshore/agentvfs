@@ -55,6 +55,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `CONTRIBUTING.md` with contribution guidelines
 
 ### Fixed
+- A failed `avfs mount` over a live mount no longer deletes the live mount's pidfile (after
+  which `vault delete` deleted a vault that was still mounted). A mount daemon removes only a
+  pidfile it wrote that still records its own pid.
+- `avfs mount` over a live avfs mount fails early with "already mounted (vault X, pid N); use
+  avfs unmount first" instead of fusermount3's "Permission denied".
+- `avfs vault delete` checks the kernel mount table (Linux), not only pidfiles, before deleting.
+- The agents-vs-worktrees bench timed a `cp -a node_modules` with the ext4 `npm ci` baseline;
+  it now times `npm ci` alone. Corrected ratio: about 1.9x (1.89x re-measured), not 1.8x.
 - Reads through a mount are ranged: large files are no longer re-read in full for every
   `read()` (64 MiB cold sequential read: 20 MiB/s -> ~480 MiB/s)
 - Writes stream to a temp file and into the store in bounded chunks instead of buffering whole
@@ -64,6 +72,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - FUSE `rename` now replaces an existing destination (rename(2) semantics) instead of failing with `EEXIST`, so `git commit`, `git config` and editors' atomic saves work inside a mount; honours `RENAME_NOREPLACE`
 
 ### Changed
+- `avfs mount` refuses a second mount of a vault that is already mounted, unless it is
+  `--read-only` (new alias of `--readonly`) or `--allow-shared` (unsafe for two writers).
+- Mount sources are now `avfs:<vault>@<avfs home>`, so mounts from different avfs homes with
+  the same vault name are told apart.
 - Mount support (`fuse` feature) is on by default on Unix; fuser 0.21 needs no libfuse on Linux.
   Build with `--no-default-features` to leave it out. Windows builds never include it
 - fuser 0.14 -> 0.21

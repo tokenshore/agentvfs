@@ -76,12 +76,32 @@ impl Env {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
+    /// Run avfs expecting failure; returns stderr.
+    fn avfs_fails(&self, args: &[&str]) -> String {
+        let out = Command::new(avfs_bin())
+            .env("HOME", self.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "avfs {:?} unexpectedly succeeded: {}",
+            args,
+            String::from_utf8_lossy(&out.stdout)
+        );
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    }
+
     fn vault(&self, name: &str) {
         self.avfs(&["vault", "create", "--shared-blob", name]);
     }
 
     fn mount(&self, vault: &str, extra: &[&str]) -> Mount {
-        let dir = self.path().join(format!("mnt-{vault}"));
+        self.mount_at(vault, &format!("mnt-{vault}"), extra)
+    }
+
+    fn mount_at(&self, vault: &str, dir: &str, extra: &[&str]) -> Mount {
+        let dir = self.path().join(dir);
         fs::create_dir_all(&dir).unwrap();
         let mut args = vec!["mount"];
         args.extend_from_slice(extra);
@@ -1111,4 +1131,105 @@ fn status_reports_live_stale_and_not_mounted() {
     let gone = status(&env);
     assert_eq!(gone["state"], "not-mounted", "{gone}");
     std::mem::forget(m);
+}
+
+/// A failed mount over a live mount must not delete the live mount's pidfile, and `vault
+/// delete` must refuse while the vault is mounted, pidfile or not.
+#[test]
+fn failed_duplicate_mount_keeps_the_live_mount() {
+    require_fuse!();
+    let env = Env::new();
+    env.vault("t");
+    let m = env.mount("t", &[]);
+    fs::write(m.p("f"), b"data\n").unwrap();
+    let mp = m.dir.to_str().unwrap().to_string();
+    let status = || -> serde_json::Value {
+        serde_json::from_str(&env.avfs(&["--json", "status", &mp])).unwrap()
+    };
+    let before = status();
+    let pid = before["pid"].as_u64().expect("pid");
+
+    // Mounting again over the live mount fails with a clear message ...
+    let err = env.avfs_fails(&["mount", "t", &mp]);
+    assert!(err.contains("already mounted"), "{err}");
+    assert!(err.contains("vault t"), "{err}");
+    assert!(err.contains(&format!("pid {pid}")), "{err}");
+    assert!(err.contains("avfs unmount"), "{err}");
+    assert!(!err.contains("Permission denied"), "{err}");
+    // ... and leaves the live mount and its pidfile alone.
+    let after = status();
+    assert_eq!(after["state"], "live", "{after}");
+    assert_eq!(after["pid"].as_u64(), Some(pid), "{after}");
+    assert_eq!(after["daemon_alive"], true, "{after}");
+    let err = env.avfs_fails(&["vault", "delete", "-y", "t"]);
+    assert!(err.contains("is mounted"), "{err}");
+    assert_eq!(fs::read(m.p("f")).unwrap(), b"data\n");
+    fs::write(m.p("g"), b"x").unwrap();
+    assert_eq!(fs::read(m.p("g")).unwrap(), b"x");
+
+    // A daemon whose own mount fails (here: a mount point without write access) does not
+    // remove a pidfile it never wrote, even when pointed at the live mount's.
+    let run = env.path().join(".avfs/run");
+    let pidfile = fs::read_dir(&run).unwrap().next().unwrap().unwrap().path();
+    let record = fs::read(&pidfile).unwrap();
+    env.vault("other");
+    let locked = env.path().join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    let out = Command::new(avfs_bin())
+        .env("HOME", env.path())
+        .args(["mount", "other", locked.to_str().unwrap(), "--pidfile"])
+        .arg(&pidfile)
+        .output()
+        .unwrap();
+    if !out.status.success() {
+        assert_eq!(fs::read(&pidfile).unwrap(), record, "pidfile changed");
+    } else {
+        // Running as root: the mount succeeded; clean it up.
+        let _ = Command::new(avfs_bin())
+            .env("HOME", env.path())
+            .args(["unmount", locked.to_str().unwrap()])
+            .output();
+    }
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Even without any pidfile, the mount table keeps the vault from being deleted.
+    fs::remove_file(&pidfile).unwrap();
+    let err = env.avfs_fails(&["vault", "delete", "-y", "t"]);
+    assert!(err.contains("is mounted"), "{err}");
+    // Put the record back so the normal unmount waits for the daemon.
+    fs::write(&pidfile, &record).unwrap();
+    drop(m);
+    env.avfs(&["vault", "delete", "-y", "t"]);
+}
+
+/// A vault already mounted can be mounted again only read-only or with `--allow-shared`.
+#[test]
+fn second_mount_of_a_vault_needs_read_only_or_allow_shared() {
+    require_fuse!();
+    let env = Env::new();
+    env.vault("v");
+    let a = env.mount_at("v", "a", &[]);
+    fs::write(a.p("f"), b"one").unwrap();
+
+    let b = env.path().join("b");
+    fs::create_dir_all(&b).unwrap();
+    let err = env.avfs_fails(&["mount", "v", b.to_str().unwrap()]);
+    assert!(err.contains("already mounted at"), "{err}");
+    assert!(err.contains("--read-only"), "{err}");
+    assert!(err.contains("--allow-shared"), "{err}");
+
+    let ro = env.mount_at("v", "b", &["--read-only"]);
+    assert_eq!(fs::read(ro.p("f")).unwrap(), b"one");
+    let e = fs::write(ro.p("g"), b"x").unwrap_err();
+    assert_eq!(e.raw_os_error(), Some(libc::EROFS));
+    drop(ro);
+
+    let shared = env.mount_at("v", "c", &["--allow-shared"]);
+    assert_eq!(fs::read(shared.p("f")).unwrap(), b"one");
+    drop(shared);
+    drop(a);
+
+    // Once unmounted, the vault mounts normally again.
+    let _again = env.mount_at("v", "b", &[]);
 }

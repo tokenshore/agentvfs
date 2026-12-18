@@ -132,6 +132,8 @@ A mounted fork is a full working copy that development tools accept: symlinks
 (`node_modules/.bin`), hard links, exec bits, nanosecond timestamps, `mmap`, `rename` over
 existing files, FIFOs and sockets. `git`, `npm ci`, `npm run`, `cargo build` with `target/` inside
 the mount and editors' atomic saves all work. Each agent gets its own `.git`, unlike worktrees.
+`npm ci` inside the mount takes about 1.9 times as long as on ext4 (corrected figure: earlier
+benchmark runs reported 1.8 times against an inflated ext4 baseline; see the benchmark page).
 
 ```bash
 # once per repo: a warm base vault (sources + installed dependencies; modes, mtimes, links kept)
@@ -156,6 +158,14 @@ Refresh the base later with the same `import` plus `--delete`; unchanged files a
 disk outside the versioned store. File watchers see every change made through the mount; changes
 written to the vault by other processes need a polling watcher. See the
 [mount reference](docs/commands.md#mount---mount-vault-as-real-directory).
+
+**Limitations.** Not supported in the mount: extended attributes (`getxattr`/`setxattr` fail
+with `ENOTSUP`), `renameat2` with `RENAME_EXCHANGE` or `RENAME_WHITEOUT` (`EINVAL`;
+`RENAME_NOREPLACE` works), device nodes, ACLs, and file locks beyond the kernel's local ones.
+A vault has one writable mount at a time: `avfs mount` refuses a second mount of a mounted vault
+unless it is `--read-only` (or `--allow-shared`, which is unsafe for two writers), and `avfs
+vault delete` refuses while the vault is mounted. Fork the vault to give another agent its own
+copy.
 
 ## How It Works
 

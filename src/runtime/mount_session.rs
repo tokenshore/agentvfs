@@ -325,7 +325,10 @@ fn mount_options(
     threads: usize,
 ) -> Config {
     let mut options = vec![
-        MountOption::FSName(format!("avfs:{}", workspace_name)),
+        MountOption::FSName(crate::vault::mounts::mount_source(
+            &crate::vault::Config::default_base_dir().unwrap_or_default(),
+            workspace_name,
+        )),
         MountOption::Subtype("avfs".to_string()),
         // The kernel enforces file modes and ownership.
         MountOption::DefaultPermissions,

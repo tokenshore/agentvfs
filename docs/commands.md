@@ -654,12 +654,27 @@ The mount behaves like a local POSIX filesystem for development tools: symlinks,
 permission bits, nanosecond timestamps (`utimensat`), `rename(2)` over existing files and
 `RENAME_NOREPLACE`, `ftruncate` with shared `mmap` writes, FIFOs and Unix sockets, and files
 that stay usable after `unlink`. `git`, `npm ci`, `npm run`, `cargo build` with `target/` inside
-the mount, and editors' atomic saves all work. Not supported: device nodes, extended
-attributes, ACLs, file locks beyond the kernel's local ones.
+the mount, and editors' atomic saves all work.
+
+**Limitations.** Not supported: extended attributes (`getxattr`, `setxattr` and `listxattr`
+fail with `ENOTSUP`), `renameat2` with `RENAME_EXCHANGE` or `RENAME_WHITEOUT` (`EINVAL`), device
+nodes, ACLs, and file locks beyond the kernel's local ones.
+
+**One writer per vault.** `avfs mount` refuses to mount over a live avfs mount ("already
+mounted (vault X, pid N); use avfs unmount first") and refuses a second mount of a vault that
+is already mounted somewhere else. A second mount is allowed with `--read-only`, or with
+`--allow-shared`. `--allow-shared` is unsafe for writers: each mount keeps its own in-memory
+cache of the vault's inodes, so two writable mounts can overwrite or hide each other's changes.
+To give a second agent a writable copy, fork the vault. `avfs vault delete` refuses while the
+vault is mounted; on Linux this is checked against the kernel's mount table, so it holds even
+when the mount's pidfile is missing.
 
 **Options:**
 - `-f, --foreground` - Run in the foreground (Ctrl-C or SIGTERM unmounts)
-- `-r, --readonly` - Mount read-only
+- `-r, --readonly` (alias `--read-only`) - Mount read-only. Allowed for a vault that is
+  already mounted elsewhere
+- `--allow-shared` - Allow a second writable mount of a vault that is already mounted.
+  **Unsafe for writers** (see above); prefer `--read-only` or a fork
 - `--allow-other` - Allow other users to access the mount
 - `--pidfile <PATH>` - Where to record the daemon (default `~/.avfs/run/<mountpoint>.json`)
 - `--scratch <PATH>` - Serve `<PATH>` (relative to the vault root) from a per-vault directory
@@ -744,7 +759,7 @@ $ avfs status --json ~/work/task-001
   "mountpoint": "/home/me/work/task-001",
   "state": "live",
   "fs_type": "fuse.avfs",
-  "source": "avfs:task-001",
+  "source": "avfs:task-001@/home/me/.avfs",
   "vault": "task-001",
   "pid": 41237,
   "daemon_alive": true,
@@ -752,7 +767,9 @@ $ avfs status --json ~/work/task-001
 }
 ```
 
-`pid` and `vault` come from the daemon's pidfile when there is one (`null` otherwise);
+`source` is `avfs:<vault>@<avfs home>` (the home is replaced by a hash when its path has
+characters that are not safe in a mount option), so mounts from different avfs homes are told
+apart. `pid` and `vault` come from the daemon's pidfile when there is one (`null` otherwise);
 `daemon_alive` says whether that process still exists.
 
 ## Maintenance Commands
