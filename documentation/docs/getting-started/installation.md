@@ -36,11 +36,11 @@ cargo install agentvfs
 # With optional backends
 cargo install agentvfs --features "sled-backend,lmdb-backend"
 
-# With FUSE support (Linux/macOS)
-cargo install agentvfs --features fuse
+# FUSE mount support (Linux/macOS) is a default feature. Without it:
+cargo install agentvfs --no-default-features
 
 # Everything
-cargo install agentvfs --features "sled-backend,lmdb-backend,fuse"
+cargo install agentvfs --features "sled-backend,lmdb-backend"
 ```
 
 ### Available features
@@ -49,7 +49,7 @@ cargo install agentvfs --features "sled-backend,lmdb-backend,fuse"
 |----------------|----------------------------------------------|
 | `sled-backend` | Sled storage backend with Tantivy search     |
 | `lmdb-backend` | LMDB storage backend with Tantivy search     |
-| `fuse`         | FUSE filesystem mounting (Linux/macOS only)  |
+| `fuse`         | FUSE filesystem mounting (Linux/macOS; on by default) |
 
 ## npm
 
@@ -128,20 +128,22 @@ cargo build --release
 sudo cp target/release/avfs /usr/local/bin/
 ```
 
-### With FUSE support
+### FUSE support
 
-FUSE allows mounting vaults as real directories. Requires system FUSE libraries:
+FUSE allows mounting vaults as real directories. It is built by default; no FUSE headers are
+needed to build. To mount, the system needs `fusermount3` and `/dev/fuse` on Linux, or macFUSE
+on macOS:
 
 === "Ubuntu/Debian"
 
     ```bash
-    sudo apt-get install libfuse3-dev
+    sudo apt-get install fuse3
     ```
 
 === "Fedora"
 
     ```bash
-    sudo dnf install fuse3-devel
+    sudo dnf install fuse3
     ```
 
 === "macOS"
@@ -150,10 +152,10 @@ FUSE allows mounting vaults as real directories. Requires system FUSE libraries:
     brew install macfuse
     ```
 
-Then build with the feature:
+Then build as usual:
 
 ```bash
-cargo build --release --features fuse
+cargo build --release
 ```
 
 ## Verify

@@ -25,18 +25,27 @@ fork-and-mount with git worktrees (cold, shared caches, sparse), fuse-overlayfs 
 real Astro/npm project and a real Cargo workspace. It measures create time, disk, first and
 incremental builds, the agent search workload and isolation, and probes FUSE correctness.
 
-The script is `scripts/bench-agents-vs-worktrees.sh`. Headline results, after the `agent-ready`
-fixes (symlinks, hard links, modes, nanosecond times, mmap, ranged reads, streaming writes):
+The script is `scripts/bench-agents-vs-worktrees.sh`. It has been run three times: before the
+`agent-ready` fixes, after them (symlinks, hard links, modes, nanosecond times, mmap, ranged
+reads, streaming writes), and after threading (fuser 0.21, optional `--threads N`, cheaper
+small-file writes). The third run was on a much busier machine, so the table gives the second
+run's seconds and the third run's ratio to fuse-overlayfs in the same run:
 
 | per extra agent | worktree + shared caches | agentvfs fork + mount | fuse-overlayfs |
 |---|---|---|---|
-| JS (npm) ready: create + install + build | 4.1 s, 265 MiB | **2.0 s, 8 MiB** (before: 7.2 s, build only with a workaround) | 2.0 s, 2 MiB |
+| JS (npm) ready: create + install + build | 4.1 s, 265 MiB | **2.0 s, 8 MiB** (before: 7.2 s, build only with a workaround; after threading: 1.23× overlay, 0.98× with `--threads 4`) | 2.0 s, 2 MiB |
 | Rust ready, warm `target/` inherited | 2.7 s (shared target) | **0.27 s, 1.6 MiB** (before: impossible, `target/` could not live in the mount) | 0.26 s, ~0 MiB |
-| Rust edit + rebuild | 0.66 s | 2.97 s with `target/` in the mount; 1.15 s with `target/` on local disk | 2.63 s |
+| Rust edit + rebuild | 0.66 s | 2.97 s with `target/` in the mount (after threading: 1.08× overlay); 1.15 s with `target/` on local disk | 2.63 s |
+
+| agentvfs write path | before | agent-ready | after threading |
+|---|---|---|---|
+| `npm ci` inside the mount, ÷ ext4 | failed | 2.2× | **1.8×** |
+| 1 / 8 agents unpacking 1553 entries, each in its own fork | — | 0.45 / 0.56 s | **0.32 / 0.46 s** (ext4: 0.04 / 0.09 s) |
 
 Every agentvfs correctness probe passes (`npm ci` and `cargo build` inside the mount, git, mmap,
 symlinks, exec bits), and agents writing at once in separate forks do not contend. Small-file
-write bursts are still about 10 times slower than ext4.
+write bursts are still several times slower than ext4. Four request threads help reads of many
+files but slow small-file writes, so mounts default to one.
 
 ---
 

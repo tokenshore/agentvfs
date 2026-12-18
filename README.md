@@ -69,6 +69,9 @@ It governs what commands run, creates checkpoints, and reports filesystem deltas
 ```bash
 cargo install agentvfs
 ```
+`avfs mount` is included by default on Linux and macOS. Mounting needs `fusermount3` (the
+`fuse3` package) on Linux or macFUSE on macOS; no libfuse headers are needed to build. Use
+`--no-default-features` to build without mount support.
 
 **With npm:**
 ```bash
@@ -182,7 +185,7 @@ This is a **top-level command boundary**—cheap, practical, and designed for ag
 | **Versioning** | `log`, `checkout`, `revert`, `diff` |
 | **Vaults** | `vault create`, `vault list`, `vault use`, `vault fork`, `vault delete` |
 | **Rollback** | `checkpoint save`, `checkpoint restore`, `checkpoint list` |
-| **Runtime** | `mount`, `unmount`, `proxy exec` |
+| **Runtime** | `mount`, `unmount`, `status`, `proxy exec` |
 | **Maintenance** | `stats`, `audit`, `quota`, `gc`, `prune` |
 
 Run `avfs --help` for the full command reference, or see the [command documentation](https://docs.neullabs.com/agentvfs/reference/commands).
@@ -191,7 +194,7 @@ Run `avfs --help` for the full command reference, or see the [command documentat
 
 See [BENCHMARKS.md](BENCHMARKS.md) for detailed performance data across SQLite, Sled, and LMDB backends—including single-vault throughput, concurrent agent workloads, and multi-vault scale tests.
 
-For a comparison against git worktrees, fuse-overlayfs and `cp -a` on real npm and Cargo projects, see [docs/benchmarks/agents-vs-worktrees.md](docs/benchmarks/agents-vs-worktrees.md). It covers per-agent create time, disk, builds, search and isolation. A JS agent forked from a warm base vault is ready (dependencies installed, first build done) in 2.0 s at about 8 MiB, against 4.1 s and 265 MiB for a git worktree with a shared npm cache. A Rust agent that inherits a warm `target/` is ready in 0.27 s.
+For a comparison against git worktrees, fuse-overlayfs and `cp -a` on real npm and Cargo projects, see [docs/benchmarks/agents-vs-worktrees.md](docs/benchmarks/agents-vs-worktrees.md). It covers per-agent create time, disk, builds, search and isolation. A JS agent forked from a warm base vault is ready (dependencies installed, first build done) in the time of one build, at about 7–8 MiB, against an `npm ci` plus a build and 265 MiB for a git worktree with a shared npm cache (2.0 s against 4.1 s on a quiet machine). A Rust agent that inherits a warm `target/` is ready in about 0.3 s. Mounts serve requests on one thread by default; `avfs mount --threads N` helps read-heavy agents (see the benchmark page).
 
 Highlights (SQLite on Apple M3 Pro):
 - **Reads:** 109 MiB/s (1 KB) → 4.5 GiB/s (1 MB)

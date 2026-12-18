@@ -20,12 +20,13 @@ That makes FUSE the bridge between agentvfs storage and standard tools such as e
 
 ## Requirements
 
-FUSE support requires building with the `fuse` feature and having a system FUSE library installed.
+FUSE support is in the default build (the `fuse` feature). Mounting needs the system's FUSE
+tools: `fusermount3` and `/dev/fuse` on Linux, macFUSE on macOS.
 
 ### Linux
 
 ```bash
-sudo apt-get install libfuse3-dev
+sudo apt-get install fuse3
 ```
 
 ### macOS
@@ -37,7 +38,7 @@ brew install macfuse
 ### Build
 
 ```bash
-cargo build --release --features fuse
+cargo build --release
 ```
 
 ## Mount a Workspace

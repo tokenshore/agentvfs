@@ -205,10 +205,16 @@ Done:
 - [x] `--scratch` paths for build output outside the versioned store
 - [x] shared blob GC on `vault delete`
 - [x] FUSE integration tests; pjdfstest subset matches ext4 (non-root)
+- [x] multi-threaded request handling (`mount --threads N`; fuser 0.21). Off by default: one
+      thread measured faster on every workload except parallel reads, because metadata writes
+      serialise on SQLite anyway; small-file writes were made ~2x faster on one thread instead
+- [x] `avfs status`, `vault create --no-use`, `AVFS_HOME`, `--scratch-seed`; mount in the
+      default build
 
 Next:
 
-- [ ] multi-threaded request handling (the FUSE loop is single-threaded; parallel builds wait on it)
+- [ ] faster small-file creates (still several times slower than ext4): fewer SQLite
+      statements per create, or a write-ahead in-memory namespace flushed in batches
 - [ ] chunked blob storage, so large files need no read cache and dedupe partially
 - [ ] copy-on-write fork of the vault file on btrfs/XFS (`vault fork` copies it on ext4)
 - [ ] extended attributes and `copy_file_range`

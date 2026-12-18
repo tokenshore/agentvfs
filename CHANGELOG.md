@@ -30,7 +30,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   size, mtime and mode are unchanged)
 - `avfs vault delete` reclaims shared blobs only the deleted vault used (`--no-gc` to skip),
   removes its scratch directory, and refuses to delete a mounted vault
+- `avfs mount --threads N` (or `$AVFS_THREADS`): serve FUSE requests on N threads, with saves of
+  written files moved to a background thread. The default stays 1: on the machines measured, one
+  thread was faster for every workload except parallel reads of many files
+- `avfs mount --scratch PATH --scratch-seed`: when the vault already holds a real directory at
+  `PATH`, copy it into the scratch directory once and link it, instead of failing
+- `avfs status MOUNTPOINT`: reports `live`, `stale` or `not-mounted`, with the daemon's vault and
+  pid (text, or JSON with `--json`)
+- `avfs vault create --no-use`: create a vault without making it the current vault
+- `AVFS_HOME` overrides `~/.avfs` for config, vaults, pidfiles, logs and scratch directories
 - `tests/fuse_test.rs`: POSIX behaviour of real FUSE mounts (skipped without `/dev/fuse`)
+- Stress tests for concurrent creates, renames and unlinks, and for git under parallel load,
+  on single- and multi-threaded mounts
 - `scripts/bench-agents-vs-worktrees.sh`: per-agent checkout benchmark against git worktrees, fuse-overlayfs and `cp -a` on real repos ([results](docs/benchmarks/agents-vs-worktrees.md))
 - LMDB storage backend with Tantivy full-text search (optional feature: `lmdb-backend`)
 - Sled storage backend with Tantivy full-text search (optional feature: `sled-backend`)
@@ -53,9 +64,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - FUSE `rename` now replaces an existing destination (rename(2) semantics) instead of failing with `EEXIST`, so `git commit`, `git config` and editors' atomic saves work inside a mount; honours `RENAME_NOREPLACE`
 
 ### Changed
+- Mount support (`fuse` feature) is on by default on Unix; fuser 0.21 needs no libfuse on Linux.
+  Build with `--no-default-features` to leave it out. Windows builds never include it
+- fuser 0.14 -> 0.21
+- Small-file writes through a mount are about 2 times faster: files up to 128 KiB are buffered in
+  memory instead of a temp file, SQLite statements (including savepoints and blob reclaim) are
+  cached, metadata is group-committed every 20 ms instead of 5 ms (`fsync` still commits at
+  once), and WAL checkpoints run as passive checkpoints from a separate connection
+- Blob reads use a pool of read-only SQLite connections (WAL), so reads do not wait on the
+  writer connection
 - SQLite schema v6 (migrated automatically): stable file ids double as inode numbers; new
   columns for mode, owner, nanosecond times, hard-link inode and symlink target
-- Mount writes are grouped into short transactions (committed every 5 ms and on `fsync`), and a
+- Mount writes are grouped into short transactions (committed every 20 ms and on `fsync`), and a
   file's history version is no longer recorded on every save unless `--history` is given
 - A mount's new content goes to the vault's own blob table, not the shared `blobs.avfs`, so many
   agents can write at once without contending for one SQLite writer
