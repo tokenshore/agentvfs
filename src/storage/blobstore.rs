@@ -133,6 +133,17 @@ impl BlobStore {
     /// Read up to `buf.len()` bytes of a blob starting at `offset`, without loading the whole
     /// blob. Returns the number of bytes read (0 at or past the end), or `None` if the blob is
     /// not in this store.
+    pub fn copy_range(
+        &self,
+        hash: &[u8; 32],
+        offset: u64,
+        len: u64,
+        out: &std::fs::File,
+    ) -> Result<Option<u64>> {
+        let conn = self.conn.lock().unwrap();
+        blob_copy_range(&conn, "contents", hash, offset, len, out)
+    }
+
     pub fn read_at(&self, hash: &[u8; 32], offset: u64, buf: &mut [u8]) -> Result<Option<usize>> {
         let conn = self.conn.lock().unwrap();
         blob_read_at(&conn, "contents", hash, offset, buf)
@@ -261,6 +272,41 @@ pub(crate) fn blob_read_at(
     let n = std::cmp::min(buf.len() as u64, len - offset) as usize;
     blob.read_at_exact(&mut buf[..n], offset as usize)?;
     Ok(Some(n))
+}
+
+/// Copy `len` bytes of the blob `hash` in `table`, starting at `offset`, to `out` at the same
+/// offset, through one incremental-blob handle. SQLite walks a blob's overflow-page chain from
+/// the start whenever a handle is opened, so reading a large blob in many small handle-per-call
+/// pieces is quadratic; one handle per copy keeps it linear. Returns the bytes copied, or `None`
+/// if the blob is not in `table`.
+pub(crate) fn blob_copy_range(
+    conn: &Connection,
+    table: &str,
+    hash: &[u8; 32],
+    offset: u64,
+    len: u64,
+    out: &std::fs::File,
+) -> Result<Option<u64>> {
+    use std::os::unix::fs::FileExt;
+    let rowid: Option<i64> = {
+        let mut stmt = conn.prepare_cached(&format!("SELECT rowid FROM {table} WHERE hash = ?"))?;
+        stmt.query_row([hash.as_slice()], |row| row.get(0))
+            .optional()?
+    };
+    let Some(rowid) = rowid else {
+        return Ok(None);
+    };
+    let blob = conn.blob_open(rusqlite::DatabaseName::Main, table, "data", rowid, true)?;
+    let end = (blob.len() as u64).min(offset.saturating_add(len));
+    let mut buf = vec![0u8; BLOB_CHUNK];
+    let mut pos = offset;
+    while pos < end {
+        let n = ((end - pos) as usize).min(BLOB_CHUNK);
+        blob.read_at_exact(&mut buf[..n], pos as usize)?;
+        out.write_all_at(&buf[..n], pos)?;
+        pos += n as u64;
+    }
+    Ok(Some(pos.saturating_sub(offset)))
 }
 
 /// Insert `size` bytes from `reader` as the blob `hash` in `table`, chunk by chunk, unless a blob

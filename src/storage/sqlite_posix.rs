@@ -27,7 +27,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use super::{now_ns, row_to_entry, SqliteBackend, ENTRY_COLS};
 use crate::error::{Result, VfsError};
 use crate::fs::{FileEntry, FileType};
-use crate::storage::blobstore::{blob_len, blob_put_streaming, blob_read_at, hash_reader};
+use crate::storage::blobstore::{
+    blob_copy_range, blob_len, blob_put_streaming, blob_read_at, hash_reader,
+};
 
 /// What [`SqliteBackend::create_node`] creates.
 #[derive(Debug, Clone)]
@@ -743,6 +745,35 @@ impl SqliteBackend {
         }
         if let Some(blobs) = &self.blobs {
             if let Some(n) = blobs.read_at(hash, offset, buf)? {
+                return Ok(n);
+            }
+        }
+        Err(VfsError::Internal(format!(
+            "content not found: {}",
+            hex::encode(hash)
+        )))
+    }
+
+    /// Copy `len` bytes of blob `hash` from `offset` into `out` (at the same offset) in one
+    /// linear pass. Use this rather than repeated [`read_blob_at`](Self::read_blob_at) calls
+    /// for large blobs. Returns the bytes copied.
+    pub fn copy_blob_range(
+        &self,
+        hash: &[u8; 32],
+        offset: u64,
+        len: u64,
+        out: &std::fs::File,
+    ) -> Result<u64> {
+        {
+            let conn = self.conn.lock().unwrap();
+            if let Some(n) =
+                blob_copy_range(&conn, self.local_blob_table(), hash, offset, len, out)?
+            {
+                return Ok(n);
+            }
+        }
+        if let Some(blobs) = &self.blobs {
+            if let Some(n) = blobs.copy_range(hash, offset, len, out)? {
                 return Ok(n);
             }
         }

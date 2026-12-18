@@ -40,8 +40,6 @@ use super::attr::{entry_to_attr, negative_attr, system_time_to_ns, BLOCK_SIZE};
 
 /// Maximum file name length.
 const NAME_MAX: usize = 255;
-/// Chunk size for copying content into a spill file.
-const COPY_CHUNK: usize = 1 << 20;
 
 /// Tunables for a mount.
 #[derive(Debug, Clone)]
@@ -116,7 +114,23 @@ struct OpenInode {
     /// Last known entry, so an open but unlinked file still has attributes.
     entry: FileEntry,
     spill: Option<Spill>,
+    /// Large stored content copied out to a temp file as it is read (see [`ReadCache`]).
+    rcache: Option<ReadCache>,
 }
+
+/// Content of a large blob, copied to an unnamed temp file front to back as reads reach it.
+/// Reading a big SQLite blob in kernel-sized pieces through a fresh handle each time is
+/// quadratic (every open walks the overflow chain from the start); copying forward in large
+/// steps through one handle keeps sequential and random reads linear.
+struct ReadCache {
+    file: std::fs::File,
+    filled: u64,
+}
+
+/// Blobs larger than this are read through a [`ReadCache`].
+const RCACHE_MIN: u64 = 1 << 20;
+/// How far past the requested range a [`ReadCache`] is filled at a time.
+const RCACHE_STEP: u64 = 8 << 20;
 
 struct Handle {
     ino: u64,
@@ -399,6 +413,7 @@ impl VfsFilesystem {
                 hash: entry.content_hash,
                 entry: entry.clone(),
                 spill: None,
+                rcache: None,
             },
         );
     }
@@ -430,15 +445,7 @@ impl VfsFilesystem {
         let mut copied = 0u64;
         if !truncate {
             if let Some(hash) = hash {
-                let mut buf = vec![0u8; COPY_CHUNK.min(size as usize).max(1)];
-                while copied < size {
-                    let n = self.db().read_blob_at(&hash, copied, &mut buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                    file.write_all_at(&buf[..n], copied)?;
-                    copied += n as u64;
-                }
+                copied = self.db().copy_blob_range(&hash, 0, size, &file)?;
             }
         }
         let st = self.inodes.get_mut(&ino).unwrap();
@@ -450,6 +457,53 @@ impl VfsFilesystem {
             last_write: now_ns(),
         });
         Ok(())
+    }
+
+    /// Read from a large stored blob through the inode's [`ReadCache`], extending it as needed.
+    fn read_cached(
+        &mut self,
+        ino: u64,
+        hash: [u8; 32],
+        total: u64,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, VfsError> {
+        let spill_dir = self.config.spill_dir.clone();
+        let want = (offset + buf.len() as u64).min(total);
+        let (needs_fill, filled) = {
+            let st = self.inodes.get_mut(&ino).unwrap();
+            if st.rcache.is_none() {
+                st.rcache = Some(ReadCache {
+                    file: tempfile::tempfile_in(&spill_dir)?,
+                    filled: 0,
+                });
+            }
+            let rc = st.rcache.as_ref().unwrap();
+            (rc.filled < want, rc.filled)
+        };
+        if needs_fill {
+            let to = want.saturating_add(RCACHE_STEP).min(total);
+            let st = self.inodes.get(&ino).unwrap();
+            let rc = st.rcache.as_ref().unwrap();
+            let n = self
+                .db()
+                .copy_blob_range(&hash, filled, to - filled, &rc.file)?;
+            let st = self.inodes.get_mut(&ino).unwrap();
+            st.rcache.as_mut().unwrap().filled = filled + n;
+        }
+        let rc = self.inodes[&ino].rcache.as_ref().unwrap();
+        let avail = rc.filled.saturating_sub(offset).min(buf.len() as u64) as usize;
+        let mut done = 0;
+        while done < avail {
+            let n = rc
+                .file
+                .read_at(&mut buf[done..avail], offset + done as u64)?;
+            if n == 0 {
+                break;
+            }
+            done += n;
+        }
+        Ok(done)
     }
 
     /// Save inode `ino`'s spill to the vault if it has unsaved writes.
@@ -982,12 +1036,18 @@ impl Filesystem for VfsFilesystem {
                 reply.data(&[]);
                 return;
             };
-            if offset >= st.entry.size {
+            let total = st.entry.size;
+            if offset >= total {
                 reply.data(&[]);
                 return;
             }
-            let len = (size as u64).min(st.entry.size - offset) as usize;
+            let len = (size as u64).min(total - offset) as usize;
             let mut buf = vec![0u8; len];
+            if total > RCACHE_MIN {
+                let n = tryr!(reply, self.read_cached(ino, hash, total, offset, &mut buf));
+                reply.data(&buf[..n]);
+                return;
+            }
             let n = tryr!(reply, self.db().read_blob_at(&hash, offset, &mut buf));
             reply.data(&buf[..n]);
             return;
