@@ -812,3 +812,171 @@ fn fifos_and_sockets() {
     fs::remove_file(&sock).unwrap();
     fs::remove_file(&fifo).unwrap();
 }
+
+/// Many threads creating, writing, renaming and unlinking in the same directories at once,
+/// on a single-threaded and a multi-threaded mount. Every surviving file must hold exactly
+/// what was last written to it, through the mount, after a remount, and in the vault.
+fn concurrent_namespace_stress(threads_flag: &[&str]) {
+    let env = Env::new();
+    env.vault("v");
+    let mut m = env.mount("v", threads_flag);
+    const WORKERS: usize = 8;
+    const ROUNDS: usize = 150;
+    for d in 0..4 {
+        fs::create_dir(m.p(&format!("d{d}"))).unwrap();
+    }
+    let root = m.dir.clone();
+    let handles: Vec<_> = (0..WORKERS)
+        .map(|w| {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                for r in 0..ROUNDS {
+                    let dir = root.join(format!("d{}", r % 4));
+                    let tmp = dir.join(format!(".tmp-{w}-{r}"));
+                    let body = format!("worker {w} round {r}\n").repeat(1 + r % 7);
+                    fs::write(&tmp, &body).unwrap();
+                    // Atomic replace of a name other workers also replace.
+                    let shared = dir.join(format!("shared-{}", r % 5));
+                    fs::rename(&tmp, &shared).unwrap();
+                    // A private file that survives, renamed across directories.
+                    let own = root
+                        .join(format!("d{}", (r + 1) % 4))
+                        .join(format!("own-{w}-{r}"));
+                    fs::write(dir.join(format!("p-{w}-{r}")), &body).unwrap();
+                    fs::rename(dir.join(format!("p-{w}-{r}")), &own).unwrap();
+                    // A file that comes and goes.
+                    let gone = dir.join(format!("gone-{w}"));
+                    fs::write(&gone, b"x").unwrap();
+                    fs::remove_file(&gone).unwrap();
+                    // Lookups racing all of the above.
+                    let _ = fs::read_dir(&dir).unwrap().count();
+                    let _ = fs::metadata(&shared);
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let check = |root: &Path| {
+        let mut own = 0;
+        for d in 0..4 {
+            for e in fs::read_dir(root.join(format!("d{d}"))).unwrap() {
+                let e = e.unwrap();
+                let name = e.file_name().into_string().unwrap();
+                let data = fs::read_to_string(e.path()).unwrap();
+                assert!(
+                    !name.starts_with(".tmp-") && !name.starts_with("gone-"),
+                    "{name}"
+                );
+                if let Some(rest) = name.strip_prefix("own-") {
+                    let (w, r) = rest.split_once('-').unwrap();
+                    let r: usize = r.parse().unwrap();
+                    assert_eq!(data, format!("worker {w} round {r}\n").repeat(1 + r % 7));
+                    assert_eq!(e.metadata().unwrap().len() as usize, data.len());
+                    own += 1;
+                } else {
+                    assert!(name.starts_with("shared-"), "{name}");
+                    // Whole content of one writer, never a mix.
+                    let first = data.lines().next().unwrap().to_string();
+                    assert!(data.lines().all(|l| l == first), "{name}: {data:?}");
+                }
+            }
+        }
+        assert_eq!(own, WORKERS * ROUNDS);
+    };
+    check(&m.dir);
+    m.unmount();
+    let m2 = env.mount("v", threads_flag);
+    check(&m2.dir);
+    let listing = env.avfs(&["--vault", "v", "ls", "/d0"]);
+    assert!(listing.contains("own-"), "{listing}");
+}
+
+#[test]
+fn concurrent_creates_renames_and_unlinks() {
+    require_fuse!();
+    concurrent_namespace_stress(&[]);
+}
+
+#[test]
+fn concurrent_creates_renames_and_unlinks_multithreaded() {
+    require_fuse!();
+    concurrent_namespace_stress(&["--threads", "4"]);
+}
+
+/// git in several worktree-like checkouts of one mount at once, plus a writer hammering the
+/// same mount: every repository must stay consistent (`git fsck`).
+#[test]
+fn git_under_parallel_load() {
+    require_fuse!();
+    if Command::new("git").arg("--version").output().is_err() {
+        eprintln!("skipping: git not installed");
+        return;
+    }
+    let env = Env::new();
+    env.vault("v");
+    let m = env.mount("v", &["--threads", "4"]);
+    let home = env.path().to_path_buf();
+    let git = move |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .env("HOME", &home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["-c", "init.defaultBranch=main"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let noise = {
+        let (dir, stop) = (m.p("noise"), stop.clone());
+        fs::create_dir(&dir).unwrap();
+        std::thread::spawn(move || {
+            let mut i = 0u64;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let p = dir.join(format!("n{}", i % 50));
+                fs::write(&p, i.to_string().repeat(100)).unwrap();
+                if i.is_multiple_of(3) {
+                    let _ = fs::remove_file(&p);
+                }
+                i += 1;
+            }
+        })
+    };
+    let repos: Vec<_> = (0..4)
+        .map(|r| {
+            let dir = m.p(&format!("repo{r}"));
+            let git = git.clone();
+            std::thread::spawn(move || {
+                fs::create_dir(&dir).unwrap();
+                git(&dir, &["init", "-q"]);
+                for c in 0..8 {
+                    for f in 0..10 {
+                        let sub = dir.join(format!("src{}", f % 3));
+                        fs::create_dir_all(&sub).unwrap();
+                        fs::write(sub.join(format!("f{f}.txt")), format!("{r} {c} {f}\n")).unwrap();
+                    }
+                    git(&dir, &["add", "-A"]);
+                    git(&dir, &["commit", "-qm", &format!("c{c}")]);
+                }
+                git(&dir, &["gc", "-q"]);
+                assert_eq!(git(&dir, &["status", "--porcelain"]), "");
+                assert_eq!(git(&dir, &["fsck", "--no-progress"]).trim(), "");
+                assert_eq!(git(&dir, &["rev-list", "--count", "HEAD"]).trim(), "8");
+            })
+        })
+        .collect();
+    for r in repos {
+        r.join().unwrap();
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    noise.join().unwrap();
+}
