@@ -28,6 +28,10 @@ pub enum VaultCommand {
         /// Also enabled by AVFS_STORAGE_MODE=shared-blob.
         #[arg(long)]
         shared_blob: bool,
+        /// Do not make the new vault the current one (by default the first vault created
+        /// becomes current)
+        #[arg(long)]
+        no_use: bool,
     },
     /// List all vaults
     List,
@@ -100,6 +104,7 @@ pub fn run(args: VaultArgs, output: &Output) -> Result<()> {
             name,
             backend,
             shared_blob,
+            no_use,
         } => {
             let backend_type: BackendType = backend
                 .parse()
@@ -123,11 +128,12 @@ pub fn run(args: VaultArgs, output: &Output) -> Result<()> {
                 StorageMode::SingleFile
             };
 
-            manager.create_with_mode(&name, backend_type, mode)?;
+            manager.create_with_options(&name, backend_type, mode, !no_use)?;
+            let current = manager.current_name()?.as_deref() == Some(name.as_str());
             if output.is_json() {
                 output.print_json(&serde_json::json!({
                     "created": name,
-                    "current": true,
+                    "current": current,
                     "backend": backend_type.to_string(),
                     "storage_mode": mode.as_setting(),
                 }));

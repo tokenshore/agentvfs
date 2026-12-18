@@ -128,15 +128,19 @@ enum Commands {
     Aliases(commands::aliases::AliasesArgs),
 
     /// Mount a vault as a FUSE filesystem
-    #[cfg(feature = "fuse")]
+    #[cfg(all(feature = "fuse", unix))]
     Mount(commands::mount::MountArgs),
 
     /// Unmount a FUSE filesystem
-    #[cfg(feature = "fuse")]
+    #[cfg(all(feature = "fuse", unix))]
     Unmount(commands::unmount::UnmountArgs),
 
+    /// Report whether a mount point is live, stale or not mounted (use --json for scripts)
+    #[cfg(all(feature = "fuse", unix))]
+    Status(commands::status::StatusArgs),
+
     /// Proxy-mediated workspace execution
-    #[cfg(feature = "fuse")]
+    #[cfg(all(feature = "fuse", unix))]
     Proxy(commands::proxy::ProxyArgs),
 
     /// Print current working directory (always /)
@@ -181,11 +185,13 @@ fn main() {
         Commands::Snapshot(args) => commands::snapshot::run(args, &output, cli.vault),
         Commands::Shell(args) => commands::shell::run(args, &output),
         Commands::Aliases(args) => commands::aliases::run(args, &output),
-        #[cfg(feature = "fuse")]
+        #[cfg(all(feature = "fuse", unix))]
         Commands::Mount(args) => commands::mount::run(args, &output),
-        #[cfg(feature = "fuse")]
+        #[cfg(all(feature = "fuse", unix))]
         Commands::Unmount(args) => commands::unmount::run(args, &output),
-        #[cfg(feature = "fuse")]
+        #[cfg(all(feature = "fuse", unix))]
+        Commands::Status(args) => commands::status::run(args, &output),
+        #[cfg(all(feature = "fuse", unix))]
         Commands::Proxy(args) => commands::proxy::run(args, &output, cli.vault),
         Commands::Pwd => {
             if cli.json {

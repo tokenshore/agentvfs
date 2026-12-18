@@ -4,7 +4,7 @@
 //! system calls. They need `/dev/fuse` and `fusermount3` (or `fusermount`); without them each
 //! test prints a note and passes.
 
-#![cfg(all(feature = "fuse", target_os = "linux"))]
+#![cfg(all(all(feature = "fuse", unix), target_os = "linux"))]
 
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
@@ -979,4 +979,136 @@ fn git_under_parallel_load() {
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     noise.join().unwrap();
+}
+
+/// `--scratch target --scratch-seed`: a warm `target/` imported into the vault is copied to the
+/// fork's scratch directory (contents, modes, nanosecond mtimes, symlinks) and replaced in the
+/// vault by the scratch link; the base vault keeps its copy.
+#[test]
+fn scratch_seed_copies_warm_target() {
+    require_fuse!();
+    let env = Env::new();
+    let src = env.path().join("src");
+    fs::create_dir_all(src.join("target/debug/deps")).unwrap();
+    fs::write(src.join("Cargo.toml"), b"[package]\n").unwrap();
+    fs::write(src.join("target/debug/app"), b"\x7fELF").unwrap();
+    fs::set_permissions(
+        src.join("target/debug/app"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::write(src.join("target/debug/deps/lib.rlib"), vec![7u8; 300_000]).unwrap();
+    std::os::unix::fs::symlink("deps/lib.rlib", src.join("target/debug/link")).unwrap();
+    let times = [
+        libc::timespec {
+            tv_sec: 1_700_000_000,
+            tv_nsec: 123_456_789,
+        },
+        libc::timespec {
+            tv_sec: 1_700_000_000,
+            tv_nsec: 987_654_321,
+        },
+    ];
+    unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            cstr(&src.join("target/debug/deps/lib.rlib")).as_ptr(),
+            times.as_ptr(),
+            0,
+        );
+    }
+    env.vault("base");
+    env.avfs(&[
+        "--vault",
+        "base",
+        "import",
+        "-r",
+        src.to_str().unwrap(),
+        "/",
+    ]);
+    env.avfs(&["vault", "fork", "base", "agent"]);
+
+    // Without --scratch-seed an existing directory is refused.
+    let dir = env.path().join("mnt-agent");
+    fs::create_dir_all(&dir).unwrap();
+    let out = Command::new(avfs_bin())
+        .env("HOME", env.path())
+        .args([
+            "mount",
+            "--scratch",
+            "target",
+            "agent",
+            dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--scratch-seed"));
+
+    let mut m = env.mount("agent", &["--scratch", "target", "--scratch-seed"]);
+    assert!(fs::symlink_metadata(m.p("target"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    let rlib = m.p("target/debug/deps/lib.rlib");
+    assert_eq!(fs::read(&rlib).unwrap(), vec![7u8; 300_000]);
+    let md = fs::metadata(&rlib).unwrap();
+    assert_eq!((md.mtime(), md.mtime_nsec()), (1_700_000_000, 987_654_321));
+    assert_eq!(
+        fs::metadata(m.p("target/debug/app")).unwrap().mode() & 0o777,
+        0o755
+    );
+    assert_eq!(
+        fs::read_link(m.p("target/debug/link")).unwrap(),
+        PathBuf::from("deps/lib.rlib")
+    );
+    let scratch = env
+        .path()
+        .join(".avfs/scratch/agent/target/debug/deps/lib.rlib");
+    assert!(scratch.exists());
+    // Build output written now lands in scratch, and survives a remount without re-seeding.
+    fs::write(m.p("target/debug/new"), b"fresh").unwrap();
+    m.unmount();
+    let m = env.mount("agent", &["--scratch", "target", "--scratch-seed"]);
+    assert_eq!(fs::read(m.p("target/debug/new")).unwrap(), b"fresh");
+    drop(m);
+    // The base vault still holds its target/.
+    let ls = env.avfs(&["--vault", "base", "ls", "/target/debug"]);
+    assert!(ls.contains("app"), "{ls}");
+}
+
+/// `avfs status`: live while mounted, stale once the daemon is gone without unmounting, and
+/// not-mounted afterwards.
+#[test]
+fn status_reports_live_stale_and_not_mounted() {
+    require_fuse!();
+    let env = Env::new();
+    env.vault("v");
+    let m = env.mount("v", &[]);
+    let mp = m.dir.to_str().unwrap().to_string();
+    let status = |env: &Env| -> serde_json::Value {
+        serde_json::from_str(&env.avfs(&["--json", "status", &mp])).unwrap()
+    };
+    let live = status(&env);
+    assert_eq!(live["state"], "live", "{live}");
+    assert_eq!(live["vault"], "v");
+    assert_eq!(live["fs_type"], "fuse.avfs");
+    assert_eq!(live["daemon_alive"], true);
+    let pid = live["pid"].as_u64().unwrap() as i32;
+
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut stale = status(&env);
+    while stale["state"] != "stale" && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+        stale = status(&env);
+    }
+    assert_eq!(stale["state"], "stale", "{stale}");
+    assert_eq!(stale["daemon_alive"], false);
+
+    // Clean up the dead mount; the pidfile goes with it.
+    env.avfs(&["unmount", "--lazy", &mp]);
+    let gone = status(&env);
+    assert_eq!(gone["state"], "not-mounted", "{gone}");
+    std::mem::forget(m);
 }

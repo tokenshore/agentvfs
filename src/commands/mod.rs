@@ -19,10 +19,10 @@ pub mod ls;
 pub mod maintain;
 pub mod meta;
 pub mod mkdir;
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 pub mod mount;
 pub mod mv;
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 pub mod proxy;
 pub mod prune;
 pub mod quota;
@@ -32,9 +32,11 @@ pub mod search;
 pub mod shell;
 pub mod snapshot;
 pub mod stats;
+#[cfg(all(feature = "fuse", unix))]
+pub mod status;
 pub mod tag;
 pub mod tree;
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 pub mod unmount;
 pub mod untag;
 pub mod vault;

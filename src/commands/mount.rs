@@ -69,6 +69,13 @@ pub struct MountArgs {
     #[arg(long = "scratch", value_name = "PATH")]
     pub scratch: Vec<String>,
 
+    /// With `--scratch`: if the vault holds a real directory at the scratch path (a warm
+    /// `target/` imported into the base vault, say), copy it into the scratch directory when
+    /// that is empty, then replace it in the vault with the scratch link. Without this flag
+    /// such a directory is an error.
+    #[arg(long, requires = "scratch")]
+    pub scratch_seed: bool,
+
     /// FUSE request loops serving the mount (default 1, or $AVFS_THREADS). More threads let
     /// parallel readers overlap, but add a thread hand-off to every request
     #[arg(long, default_value_t = 0)]
@@ -137,7 +144,12 @@ pub fn run(args: MountArgs, output: &Output) -> Result<()> {
             "FUSE mounts require the SQLite backend".to_string(),
         ));
     };
-    ensure_scratch_links(db, &args.scratch)?;
+    ensure_scratch_links(
+        db,
+        &args.scratch,
+        args.scratch_seed
+            .then(|| scratch_root(&config, &args.vault)),
+    )?;
 
     let mount_config = MountConfig {
         readonly: args.readonly,
@@ -233,6 +245,9 @@ fn spawn_daemon(
     for s in &args.scratch {
         cmd.arg("--scratch").arg(s);
     }
+    if args.scratch_seed {
+        cmd.arg("--scratch-seed");
+    }
     if args.threads > 0 {
         cmd.arg("--threads").arg(args.threads.to_string());
     }
@@ -294,8 +309,14 @@ fn redirect_stdout_to_null() {
     }
 }
 
-/// Make each `--scratch` path a scratch symlink in the vault (creating it if missing).
-fn ensure_scratch_links(db: &SqliteBackend, paths: &[String]) -> Result<()> {
+/// Make each `--scratch` path a scratch symlink in the vault (creating it if missing). With
+/// `seed_root` (`--scratch-seed`), a real directory at the path is first copied into the scratch
+/// directory under `seed_root` (if that is empty) and then removed from the vault.
+fn ensure_scratch_links(
+    db: &SqliteBackend,
+    paths: &[String],
+    seed_root: Option<PathBuf>,
+) -> Result<()> {
     for raw in paths {
         let rel = raw.trim_matches('/');
         if rel.is_empty()
@@ -327,10 +348,23 @@ fn ensure_scratch_links(db: &SqliteBackend, paths: &[String]) -> Result<()> {
                 db.remove_node(parent, name, false)?;
                 db.create_node(parent, name, NodeKind::Symlink(target), 0o777, None, None)?;
             }
-            Some(_) => {
-                return Err(VfsError::AlreadyExists(PathBuf::from(format!(
-                    "/{rel} exists in the vault; remove it (avfs rm -r) before using it as scratch"
-                ))));
+            Some(e) => {
+                let Some(root) = &seed_root else {
+                    return Err(VfsError::AlreadyExists(PathBuf::from(format!(
+                        "/{rel} exists in the vault; pass --scratch-seed to move it to the \
+                         scratch directory, or remove it (avfs rm -r) first"
+                    ))));
+                };
+                let dest = root.join(rel);
+                let empty = std::fs::read_dir(&dest)
+                    .map(|mut d| d.next().is_none())
+                    .unwrap_or(true);
+                if empty {
+                    std::fs::create_dir_all(&dest)?;
+                    seed_scratch(db, &e, &dest)?;
+                }
+                db.remove_tree(parent, name)?;
+                db.create_node(parent, name, NodeKind::Symlink(target), 0o777, None, None)?;
             }
             None => {
                 db.create_node(parent, name, NodeKind::Symlink(target), 0o777, None, None)?;
@@ -338,6 +372,55 @@ fn ensure_scratch_links(db: &SqliteBackend, paths: &[String]) -> Result<()> {
         }
         exclude_from_git(db, rel)?;
     }
+    Ok(())
+}
+
+/// Copy the vault entry `entry` to `dest` on local disk, keeping modes, symlinks and
+/// nanosecond mtimes (cargo and other build tools compare them), so a seeded build directory
+/// stays warm. A directory's contents go into `dest` itself.
+fn seed_scratch(db: &SqliteBackend, entry: &crate::fs::FileEntry, dest: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mtime = mount_mtime(entry);
+    match entry.file_type {
+        crate::fs::FileType::Directory => {
+            std::fs::create_dir_all(dest)?;
+            for child in db.list_children(entry.id)? {
+                seed_scratch(db, &child, &dest.join(&child.name))?;
+            }
+            std::fs::set_permissions(dest, std::fs::Permissions::from_mode(entry.perm()))?;
+            set_mtime(dest, mtime)?;
+        }
+        crate::fs::FileType::Symlink => {
+            if let Some(t) = &entry.link_target {
+                std::os::unix::fs::symlink(t, dest)?;
+            }
+        }
+        crate::fs::FileType::File => {
+            let f = std::fs::File::create(dest)?;
+            if let Some(hash) = &entry.content_hash {
+                db.copy_blob_range(hash, 0, entry.size, &f)?;
+            }
+            f.set_permissions(std::fs::Permissions::from_mode(entry.perm()))?;
+            f.set_modified(mtime)?;
+        }
+        // FIFOs and sockets have no content worth seeding.
+        crate::fs::FileType::Special => {}
+    }
+    Ok(())
+}
+
+fn mount_mtime(entry: &crate::fs::FileEntry) -> std::time::SystemTime {
+    let ns = entry.modified_at.timestamp_nanos_opt().unwrap_or(0);
+    if ns >= 0 {
+        std::time::UNIX_EPOCH + Duration::from_nanos(ns as u64)
+    } else {
+        std::time::UNIX_EPOCH
+    }
+}
+
+fn set_mtime(path: &Path, t: std::time::SystemTime) -> Result<()> {
+    let f = std::fs::File::open(path)?;
+    f.set_times(std::fs::FileTimes::new().set_modified(t))?;
     Ok(())
 }
 

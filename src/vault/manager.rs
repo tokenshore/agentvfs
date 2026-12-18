@@ -78,6 +78,23 @@ impl VaultManager {
         backend: BackendType,
         mode: StorageMode,
     ) -> Result<()> {
+        self.create_with_options(name, backend, mode, true)
+    }
+
+    /// Name of the current vault, if one is selected.
+    pub fn current_name(&self) -> Result<Option<String>> {
+        self.config.current_vault()
+    }
+
+    /// Create a vault. With `use_if_first`, it becomes the current vault when none is
+    /// selected yet; otherwise the current vault is left alone.
+    pub fn create_with_options(
+        &self,
+        name: &str,
+        backend: BackendType,
+        mode: StorageMode,
+        use_if_first: bool,
+    ) -> Result<()> {
         validate_workspace_name(name)?;
 
         if self.config.vault_exists(name) {
@@ -102,7 +119,7 @@ impl VaultManager {
         }
 
         // If no current vault, set this as current
-        if self.config.current_vault()?.is_none() {
+        if use_if_first && self.config.current_vault()?.is_none() {
             self.config.set_current_vault(name)?;
         }
 

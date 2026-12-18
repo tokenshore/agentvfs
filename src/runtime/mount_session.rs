@@ -59,8 +59,9 @@ impl MountSession {
         let config = MountConfig {
             readonly,
             spill_dir: default_spill_dir(),
-            scratch_root: dirs::home_dir()
-                .map(|h| h.join(".avfs").join("scratch").join(workspace_name)),
+            scratch_root: crate::vault::Config::default_base_dir()
+                .ok()
+                .map(|b| b.join("scratch").join(workspace_name)),
             ..MountConfig::default()
         };
         Self::spawn_with(
@@ -304,15 +305,15 @@ fn block_termination_signals() -> libc::sigset_t {
     }
 }
 
-/// Where spill files go by default: `$AVFS_SPILL_DIR`, else `~/.avfs/spill` (local disk, not a
-/// RAM-backed `/tmp`).
+/// Where spill files go by default: `$AVFS_SPILL_DIR`, else `spill/` in the avfs home
+/// (`$AVFS_HOME` or `~/.avfs`: local disk, not a RAM-backed `/tmp`).
 pub fn default_spill_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("AVFS_SPILL_DIR") {
         return PathBuf::from(dir);
     }
-    dirs::home_dir()
-        .map(|h| h.join(".avfs").join("spill"))
-        .unwrap_or_else(std::env::temp_dir)
+    crate::vault::Config::default_base_dir()
+        .map(|b| b.join("spill"))
+        .unwrap_or_else(|_| std::env::temp_dir())
 }
 
 /// Session configuration: mount options, and `threads` request loops, each with its own

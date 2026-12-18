@@ -303,10 +303,14 @@ avfs vault create <NAME> [OPTIONS]
 
 **Options:**
 - `--path <PATH>` - Custom database path
+- `--no-use` - Do not make the new vault the current vault, even when it is the first one.
+  Scripts that create vaults for other processes (for example one per agent) should pass
+  this so they never change the user's current vault
 
 **Examples:**
 ```bash
 avfs vault create myproject
+avfs vault create task-001 --no-use
 avfs vault create backup --path /mnt/external/backup.avfs
 avfs vault create fast --backend sled
 ```
@@ -628,7 +632,12 @@ avfs cat /data.txt | sort | uniq | avfs write /sorted.txt
 avfs cat /log.txt | grep ERROR | avfs write /errors.txt
 ```
 
-## Mount Commands (requires `fuse` feature)
+## Mount Commands
+
+Mounting is part of the default build on Linux and macOS (the `fuse` cargo feature is on by
+default). On Linux no libfuse is needed at build time; the system needs the `fuse3` package
+(for `fusermount3`) and `/dev/fuse`. On macOS install macFUSE. To build without mount support,
+for example on Windows, use `cargo install --path . --no-default-features`.
 
 ### mount - Mount vault as real directory
 
@@ -665,11 +674,20 @@ attributes, ACLs, file locks beyond the kernel's local ones.
 - `--writeback-cache` - Let the kernel buffer writes. Faster for many small writes; a crash of
   the daemon can lose more unsaved data
 - `--history` - Record a file version on every save (off by default; use checkpoints)
+- `--scratch-seed` - Use with `--scratch`. If the vault already contains a real directory at a
+  scratch path (for example a `node_modules` imported with the source tree), copy it into the
+  scratch directory once (when the scratch directory is empty), then replace it in the vault
+  with the scratch link. Without this flag such a mount fails with an error that names the path
+- `--threads <N>` - Number of FUSE request threads (default 1, or `$AVFS_THREADS`). With more
+  than one thread, saving written files moves to a background thread; durability is unchanged
+  (`fsync` still waits for the save). On the machines measured so far one thread was fastest,
+  so leave the default unless your workload is mostly parallel reads
 
 **Examples:**
 ```bash
 avfs mount task-001 ~/work/task-001
 avfs mount --scratch target task-001 ~/work/task-001
+avfs mount --scratch node_modules --scratch-seed task-001 ~/work/task-001
 avfs mount --readonly base /mnt/base-ro
 ```
 
@@ -702,6 +720,40 @@ Unmounts the vault and waits for the mount daemon to save pending writes and exi
 **Options:**
 - `-l, --lazy` - Detach now even if the mount is busy; clean up when it is no longer used
 - `--timeout <SECS>` - How long to wait for the daemon (default 30)
+
+### status - Report the state of a mount
+
+```bash
+avfs status <MOUNTPOINT>
+```
+
+Reports the state of the mount at `<MOUNTPOINT>` (one line of text, or JSON with `--json`) and
+always exits 0, so scripts can branch on `state`:
+
+- `live` - an avfs mount that answers requests
+- `stale` - the kernel still lists the mount but the daemon is gone or does not answer
+  (`Transport endpoint is not connected`); clean up with `avfs unmount --lazy` or
+  `fusermount3 -uz`
+- `not-mounted` - nothing is mounted there
+
+```bash
+$ avfs status ~/work/task-001
+/home/me/work/task-001: live (vault task-001, pid 41237)
+$ avfs status --json ~/work/task-001
+{
+  "mountpoint": "/home/me/work/task-001",
+  "state": "live",
+  "fs_type": "fuse.avfs",
+  "source": "avfs:task-001",
+  "vault": "task-001",
+  "pid": 41237,
+  "daemon_alive": true,
+  "error": null
+}
+```
+
+`pid` and `vault` come from the daemon's pidfile when there is one (`null` otherwise);
+`daemon_alive` says whether that process still exists.
 
 ## Maintenance Commands
 
@@ -859,6 +911,13 @@ These options work with all commands:
 - `--version` - Show avfs version
 - `--quiet` - Suppress non-error output
 - `--verbose` - Show detailed output
+
+## Environment Variables
+
+- `AVFS_HOME` - Directory for avfs state instead of `~/.avfs`: the config file, vault
+  databases, the shared blob store, mount pidfiles (`run/`), logs, scratch directories and shell
+  history. Useful for tests and for tools that keep their vaults apart from the user's
+- `AVFS_THREADS` - Default for `avfs mount --threads`
 
 ## JSON Output
 

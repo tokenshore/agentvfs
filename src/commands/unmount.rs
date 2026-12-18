@@ -9,7 +9,7 @@ use serde::Serialize;
 use crate::commands::mount::{default_pidfile, MountRecord};
 use crate::commands::Output;
 use crate::error::{Result, VfsError};
-use crate::mount::util::{is_mountpoint, unmount_path};
+use crate::mount::util::{is_mountpoint, resolve_mountpoint, unmount_path};
 use crate::vault::Config;
 
 #[derive(Args)]
@@ -35,7 +35,7 @@ struct UnmountOutput {
 
 pub fn run(args: UnmountArgs, output: &Output) -> Result<()> {
     let mp = Path::new(&args.mountpoint);
-    let canon = mp.canonicalize().unwrap_or_else(|_| mp.to_path_buf());
+    let canon = resolve_mountpoint(mp);
     let config = Config::new()?;
     let pidfile = default_pidfile(&config, &canon);
     let record: Option<MountRecord> = std::fs::read_to_string(&pidfile)
@@ -82,7 +82,8 @@ pub fn run(args: UnmountArgs, output: &Output) -> Result<()> {
     Ok(())
 }
 
-fn process_alive(pid: u32) -> bool {
+/// Whether process `pid` exists and is not a zombie.
+pub(crate) fn process_alive(pid: u32) -> bool {
     // SAFETY: signal 0 only checks for existence.
     let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
     if rc != 0 {

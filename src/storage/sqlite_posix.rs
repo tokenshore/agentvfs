@@ -1134,6 +1134,50 @@ impl SqliteBackend {
         Ok(true)
     }
 
+    /// Remove `parent/name` and everything below it, in one transaction, reclaiming private
+    /// blobs nothing references any more.
+    pub fn remove_tree(&self, parent: i64, name: &str) -> Result<()> {
+        let hashes = {
+            let conn = self.conn.lock().unwrap();
+            in_tx(&conn, self.batching(), |conn| {
+                let entry = entry_by_name(conn, parent, name)?.ok_or_else(|| not_found(name))?;
+                let mut hashes = Vec::new();
+                Self::collect_hashes(conn, &entry, &mut hashes)?;
+                Self::remove_subtree_locked(conn, &entry)?;
+                touch_dir(conn, parent, now_ns())?;
+                Ok(hashes)
+            })?
+        };
+        let mut seen = std::collections::HashSet::new();
+        for h in hashes {
+            if seen.insert(h) {
+                self.reclaim_if_unreferenced(&h)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_hashes(conn: &Connection, entry: &FileEntry, out: &mut Vec<[u8; 32]>) -> Result<()> {
+        if let Some(h) = entry.content_hash {
+            out.push(h);
+        }
+        if entry.is_dir() {
+            let children: Vec<FileEntry> = {
+                let mut stmt = conn.prepare_cached(&format!(
+                    "SELECT {ENTRY_COLS} FROM files WHERE parent_id = ?"
+                ))?;
+                let rows = stmt
+                    .query_map([entry.id], row_to_entry)?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                rows
+            };
+            for child in &children {
+                Self::collect_hashes(conn, child, out)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Within an import: remove an entry and everything below it.
     pub fn import_remove(&self, id: i64) -> Result<()> {
         let conn = self.conn.lock().unwrap();

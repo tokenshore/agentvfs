@@ -9,7 +9,7 @@ use crate::storage::BackendType;
 /// Global avfs configuration directory.
 #[derive(Clone)]
 pub struct Config {
-    /// Base directory (~/.avfs)
+    /// Base directory (`$AVFS_HOME`, else ~/.avfs)
     base_dir: PathBuf,
 }
 
@@ -29,8 +29,11 @@ impl Config {
         Ok(config)
     }
 
-    /// Get the default base directory (~/.avfs).
-    fn default_base_dir() -> Result<PathBuf> {
+    /// Get the default base directory: `$AVFS_HOME` if set, else `~/.avfs`.
+    pub fn default_base_dir() -> Result<PathBuf> {
+        if let Some(dir) = std::env::var_os("AVFS_HOME").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(dir));
+        }
         let home = std::env::var("HOME")
             .map(PathBuf::from)
             .ok()
