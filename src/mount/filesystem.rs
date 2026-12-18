@@ -137,6 +137,66 @@ pub struct VfsFilesystem {
     cached_hash: HashMap<u64, [u8; 32]>,
     tracker: Arc<KernelCacheTracker>,
     seen_epoch: u64,
+    trace: Arc<OpTrace>,
+}
+
+/// Per-operation counts and time, printed at unmount when `AVFS_TRACE` is set.
+#[derive(Default)]
+pub struct OpTrace {
+    enabled: bool,
+    ops: Mutex<HashMap<&'static str, (u64, Duration)>>,
+}
+
+/// Records one operation's duration when dropped.
+pub struct Span<'a> {
+    trace: &'a OpTrace,
+    op: &'static str,
+    start: Option<std::time::Instant>,
+}
+
+impl OpTrace {
+    fn from_env() -> Self {
+        Self {
+            enabled: std::env::var_os("AVFS_TRACE").is_some(),
+            ops: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn span(&self, op: &'static str) -> Span<'_> {
+        Span {
+            trace: self,
+            op,
+            start: self.enabled.then(std::time::Instant::now),
+        }
+    }
+
+    fn report(&self) {
+        if !self.enabled {
+            return;
+        }
+        let ops = self.ops.lock().unwrap();
+        let mut rows: Vec<_> = ops.iter().collect();
+        rows.sort_by_key(|(_, (_, t))| std::cmp::Reverse(*t));
+        eprintln!("avfs trace: op count total_ms avg_us");
+        for (op, (n, t)) in rows {
+            eprintln!(
+                "avfs trace: {op} {n} {:.1} {:.1}",
+                t.as_secs_f64() * 1e3,
+                t.as_secs_f64() * 1e6 / *n as f64
+            );
+        }
+    }
+}
+
+impl Drop for Span<'_> {
+    fn drop(&mut self) {
+        if let Some(start) = self.start {
+            let mut ops = self.trace.ops.lock().unwrap();
+            let e = ops.entry(self.op).or_default();
+            e.0 += 1;
+            e.1 += start.elapsed();
+        }
+    }
 }
 
 fn errno(e: &VfsError) -> i32 {
@@ -215,6 +275,9 @@ impl VfsFilesystem {
             ));
         };
         db.set_private_writes(true);
+        // The mount is the vault's only writer while it runs: group metadata writes into
+        // transactions that the mount session commits every few milliseconds.
+        db.set_batching(true);
         std::fs::create_dir_all(&config.spill_dir)?;
         let seen_epoch = tracker.external_epoch.load(Ordering::Relaxed);
         Ok(Self {
@@ -229,6 +292,7 @@ impl VfsFilesystem {
             cached_hash: HashMap::new(),
             tracker,
             seen_epoch,
+            trace: Arc::new(OpTrace::from_env()),
         })
     }
 
@@ -487,11 +551,15 @@ impl Filesystem for VfsFilesystem {
     }
 
     fn destroy(&mut self) {
+        self.trace.report();
         self.persist_all();
+        self.db().set_batching(false);
         let _ = self.db().compact_light();
     }
 
     fn lookup(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEntry) {
+        let trace = self.trace.clone();
+        let _t = trace.span("lookup");
         self.check_external_change();
         let name_str = name_or_reply!(reply, name);
         match self.db().lookup(parent as i64, name_str) {
@@ -512,6 +580,8 @@ impl Filesystem for VfsFilesystem {
     }
 
     fn getattr(&mut self, _req: &Request, ino: u64, reply: ReplyAttr) {
+        let trace = self.trace.clone();
+        let _t = trace.span("getattr");
         self.check_external_change();
         let (entry, live) = tryr!(reply, self.entry_live(ino));
         let attr = tryr!(reply, self.attr_of_live(&entry, live));
@@ -537,6 +607,8 @@ impl Filesystem for VfsFilesystem {
         _flags: Option<u32>,
         reply: ReplyAttr,
     ) {
+        let trace = self.trace.clone();
+        let _t = trace.span("setattr");
         if self.config.readonly {
             reply.error(libc::EROFS);
             return;
@@ -594,6 +666,8 @@ impl Filesystem for VfsFilesystem {
     }
 
     fn readlink(&mut self, _req: &Request, ino: u64, reply: ReplyData) {
+        let trace = self.trace.clone();
+        let _t = trace.span("readlink");
         let entry = tryr!(reply, self.entry(ino));
         match entry.link_target {
             Some(t) if entry.is_symlink() => {
@@ -621,6 +695,8 @@ impl Filesystem for VfsFilesystem {
         _rdev: u32,
         reply: ReplyEntry,
     ) {
+        let trace = self.trace.clone();
+        let _t = trace.span("mknod");
         if self.config.readonly {
             reply.error(libc::EROFS);
             return;
@@ -649,6 +725,8 @@ impl Filesystem for VfsFilesystem {
         _umask: u32,
         reply: ReplyEntry,
     ) {
+        let trace = self.trace.clone();
+        let _t = trace.span("mkdir");
         if self.config.readonly {
             reply.error(libc::EROFS);
             return;
@@ -664,6 +742,8 @@ impl Filesystem for VfsFilesystem {
     }
 
     fn unlink(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let trace = self.trace.clone();
+        let _t = trace.span("unlink");
         if self.config.readonly {
             reply.error(libc::EROFS);
             return;
@@ -674,6 +754,8 @@ impl Filesystem for VfsFilesystem {
     }
 
     fn rmdir(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let trace = self.trace.clone();
+        let _t = trace.span("rmdir");
         if self.config.readonly {
             reply.error(libc::EROFS);
             return;
@@ -691,6 +773,8 @@ impl Filesystem for VfsFilesystem {
         link: &std::path::Path,
         reply: ReplyEntry,
     ) {
+        let trace = self.trace.clone();
+        let _t = trace.span("symlink");
         if self.config.readonly {
             reply.error(libc::EROFS);
             return;
@@ -725,6 +809,8 @@ impl Filesystem for VfsFilesystem {
         flags: u32,
         reply: ReplyEmpty,
     ) {
+        let trace = self.trace.clone();
+        let _t = trace.span("rename");
         if self.config.readonly {
             reply.error(libc::EROFS);
             return;
@@ -761,6 +847,8 @@ impl Filesystem for VfsFilesystem {
         newname: &OsStr,
         reply: ReplyEntry,
     ) {
+        let trace = self.trace.clone();
+        let _t = trace.span("link");
         if self.config.readonly {
             reply.error(libc::EROFS);
             return;
@@ -776,6 +864,8 @@ impl Filesystem for VfsFilesystem {
     }
 
     fn open(&mut self, _req: &Request, ino: u64, flags: i32, reply: ReplyOpen) {
+        let trace = self.trace.clone();
+        let _t = trace.span("open");
         self.check_external_change();
         let entry = tryr!(reply, self.entry(ino));
         if entry.is_dir() {
@@ -816,6 +906,8 @@ impl Filesystem for VfsFilesystem {
         flags: i32,
         reply: ReplyCreate,
     ) {
+        let trace = self.trace.clone();
+        let _t = trace.span("create");
         if self.config.readonly {
             reply.error(libc::EROFS);
             return;
@@ -868,6 +960,8 @@ impl Filesystem for VfsFilesystem {
         _lock_owner: Option<u64>,
         reply: ReplyData,
     ) {
+        let trace = self.trace.clone();
+        let _t = trace.span("read");
         let offset = offset.max(0) as u64;
         if let Some(st) = self.inodes.get(&ino) {
             if let Some(spill) = &st.spill {
@@ -923,6 +1017,8 @@ impl Filesystem for VfsFilesystem {
         _lock_owner: Option<u64>,
         reply: ReplyWrite,
     ) {
+        let trace = self.trace.clone();
+        let _t = trace.span("write");
         if self.config.readonly {
             reply.error(libc::EROFS);
             return;
@@ -959,6 +1055,8 @@ impl Filesystem for VfsFilesystem {
     }
 
     fn flush(&mut self, _req: &Request, ino: u64, _fh: u64, _lock_owner: u64, reply: ReplyEmpty) {
+        let trace = self.trace.clone();
+        let _t = trace.span("flush");
         tryr!(reply, self.persist(ino));
         reply.ok();
     }
@@ -973,6 +1071,8 @@ impl Filesystem for VfsFilesystem {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
+        let trace = self.trace.clone();
+        let _t = trace.span("release");
         let Some(handle) = self.handles.remove(&fh) else {
             reply.ok();
             return;
@@ -982,11 +1082,16 @@ impl Filesystem for VfsFilesystem {
     }
 
     fn fsync(&mut self, _req: &Request, ino: u64, _fh: u64, _datasync: bool, reply: ReplyEmpty) {
+        let trace = self.trace.clone();
+        let _t = trace.span("fsync");
         tryr!(reply, self.persist(ino));
+        tryr!(reply, self.db().commit_batch());
         reply.ok();
     }
 
     fn opendir(&mut self, _req: &Request, ino: u64, _flags: i32, reply: ReplyOpen) {
+        let trace = self.trace.clone();
+        let _t = trace.span("opendir");
         self.check_external_change();
         let entry = tryr!(reply, self.entry(ino));
         if !entry.is_dir() {
@@ -1007,6 +1112,8 @@ impl Filesystem for VfsFilesystem {
         offset: i64,
         mut reply: ReplyDirectory,
     ) {
+        let trace = self.trace.clone();
+        let _t = trace.span("readdir");
         let Some(children) = self.dirs.get(&fh) else {
             reply.error(libc::EBADF);
             return;
@@ -1048,6 +1155,8 @@ impl Filesystem for VfsFilesystem {
         offset: i64,
         mut reply: ReplyDirectoryPlus,
     ) {
+        let trace = self.trace.clone();
+        let _t = trace.span("readdirplus");
         let Some(children) = self.dirs.get(&fh).cloned() else {
             reply.error(libc::EBADF);
             return;
@@ -1088,6 +1197,8 @@ impl Filesystem for VfsFilesystem {
     }
 
     fn releasedir(&mut self, _req: &Request, _ino: u64, fh: u64, _flags: i32, reply: ReplyEmpty) {
+        let trace = self.trace.clone();
+        let _t = trace.span("releasedir");
         self.dirs.remove(&fh);
         reply.ok();
     }
@@ -1100,10 +1211,15 @@ impl Filesystem for VfsFilesystem {
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
+        let trace = self.trace.clone();
+        let _t = trace.span("fsyncdir");
+        tryr!(reply, self.db().commit_batch());
         reply.ok();
     }
 
     fn statfs(&mut self, _req: &Request, _ino: u64, reply: ReplyStatfs) {
+        let trace = self.trace.clone();
+        let _t = trace.span("statfs");
         // Report the free space of the disk the vault lives on: tools check it before writing.
         let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
         let dir = std::ffi::CString::new(self.config.spill_dir.as_os_str().as_bytes())
@@ -1137,6 +1253,8 @@ impl Filesystem for VfsFilesystem {
     }
 
     fn access(&mut self, _req: &Request, ino: u64, _mask: i32, reply: ReplyEmpty) {
+        let trace = self.trace.clone();
+        let _t = trace.span("access");
         // The kernel checks permissions itself (`default_permissions`); only existence here.
         tryr!(reply, self.entry(ino));
         reply.ok();
@@ -1152,6 +1270,8 @@ impl Filesystem for VfsFilesystem {
         mode: i32,
         reply: ReplyEmpty,
     ) {
+        let trace = self.trace.clone();
+        let _t = trace.span("fallocate");
         if self.config.readonly {
             reply.error(libc::EROFS);
             return;

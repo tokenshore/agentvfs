@@ -43,6 +43,9 @@ pub enum VaultCommand {
         /// Skip confirmation
         #[arg(short = 'y', long)]
         yes: bool,
+        /// Do not reclaim shared blobs that only this vault used
+        #[arg(long)]
+        no_gc: bool,
     },
     /// Show information about current or specified vault
     Info {
@@ -171,7 +174,7 @@ pub fn run(args: VaultArgs, output: &Output) -> Result<()> {
                 println!("Now using vault: {}", name);
             }
         }
-        VaultCommand::Delete { name, yes } => {
+        VaultCommand::Delete { name, yes, no_gc } => {
             if !yes && !output.is_json() {
                 eprintln!(
                     "Warning: This will permanently delete vault '{}' and all its contents.",
@@ -180,11 +183,18 @@ pub fn run(args: VaultArgs, output: &Output) -> Result<()> {
                 eprintln!("Use -y flag to confirm deletion.");
                 return Ok(());
             }
-            manager.delete(&name)?;
+            let reclaimed = manager.delete_and_gc(&name, !no_gc)?;
             if output.is_json() {
                 output.print_json(&serde_json::json!({
                     "deleted": name,
+                    "blobs_reclaimed": reclaimed.map(|r| r.0),
+                    "bytes_reclaimed": reclaimed.map(|r| r.1),
                 }));
+            } else if let Some((blobs, bytes)) = reclaimed.filter(|r| r.0 > 0) {
+                println!(
+                    "Deleted vault: {} (reclaimed {} shared blobs, {} bytes)",
+                    name, blobs, bytes
+                );
             } else {
                 println!("Deleted vault: {}", name);
             }

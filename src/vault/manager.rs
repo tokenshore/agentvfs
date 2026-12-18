@@ -216,7 +216,61 @@ impl VaultManager {
 
     /// Delete a vault.
     pub fn delete(&self, name: &str) -> Result<()> {
-        self.config.delete_vault_file(name)
+        self.delete_and_gc(name, false).map(|_| ())
+    }
+
+    /// Delete a vault and its scratch directory. Refuses while the vault is mounted. With
+    /// `gc` and a shared-blob vault, then reclaims shared blobs that no remaining vault
+    /// references (older than a one-minute grace period, so a concurrent import is safe).
+    /// Returns (blobs, bytes) reclaimed.
+    pub fn delete_and_gc(&self, name: &str, gc: bool) -> Result<Option<(u64, u64)>> {
+        if let Some(mp) = self.mounted_at(name) {
+            return Err(VfsError::InvalidInput(format!(
+                "vault '{name}' is mounted at {}; unmount it first",
+                mp.display()
+            )));
+        }
+        let shared = self
+            .open(name)
+            .map(|b| b.storage_mode() == crate::storage::StorageMode::SharedBlob)
+            .unwrap_or(false);
+        self.config.delete_vault_file(name)?;
+        let scratch = self.config.base_dir().join("scratch").join(name);
+        if scratch.is_dir() {
+            let _ = std::fs::remove_dir_all(&scratch);
+        }
+        if gc && shared {
+            let stats =
+                WorkspaceService::with_config(self.config.clone()).gc_shared_store(60, false)?;
+            return Ok(Some(stats));
+        }
+        Ok(None)
+    }
+
+    /// Mount point of a live `avfs mount` of this vault, from the mount pidfiles.
+    pub fn mounted_at(&self, name: &str) -> Option<std::path::PathBuf> {
+        let dir = self.config.base_dir().join("run");
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let Ok(text) = std::fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            if v["vault"].as_str() != Some(name) {
+                continue;
+            }
+            let pid = v["pid"].as_u64().unwrap_or(0) as i32;
+            // SAFETY: signal 0 only checks that the process exists.
+            #[cfg(unix)]
+            let alive = pid > 0 && unsafe { libc::kill(pid, 0) } == 0;
+            #[cfg(not(unix))]
+            let alive = pid > 0;
+            if alive {
+                return v["mountpoint"].as_str().map(std::path::PathBuf::from);
+            }
+        }
+        None
     }
 
     /// Fork an existing vault into a new vault.

@@ -200,7 +200,11 @@ impl Drop for MountSession {
     }
 }
 
-/// Polls the vault for changes made by other processes and invalidates kernel caches.
+/// How long a mount's batched metadata writes may stay uncommitted.
+const COMMIT_INTERVAL: Duration = Duration::from_millis(5);
+
+/// Commits the mount's batched writes, and polls the vault for changes made by other processes
+/// to invalidate kernel caches.
 struct Watcher {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -219,8 +223,17 @@ impl Watcher {
                 return;
             };
             let mut last = db.data_version().ok();
+            let mut tick = 0u32;
             while !stop_flag.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(250));
+                // Commit the mount's batched writes a few milliseconds after they happen.
+                std::thread::sleep(COMMIT_INTERVAL);
+                if let Err(e) = db.commit_batch() {
+                    eprintln!("avfs: commit failed: {e}");
+                }
+                tick += 1;
+                if !tick.is_multiple_of(50) {
+                    continue;
+                }
                 let now = db.data_version().ok();
                 if now == last {
                     continue;

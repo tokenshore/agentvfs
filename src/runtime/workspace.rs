@@ -119,13 +119,20 @@ impl WorkspaceService {
 
         let blobs = crate::storage::BlobStore::open_shared(self.config.base_dir())?;
         let mut live: HashSet<Vec<u8>> = HashSet::new();
+        let mut local = (0u64, 0u64);
         for name in self.config.list_vaults()? {
             let backend = self.open(&name)?;
             for hash in backend.referenced_content_hashes()? {
                 live.insert(hash);
             }
+            if let Some(db) = backend.as_sqlite() {
+                let (n, b) = db.gc_local_blobs(dry_run)?;
+                local.0 += n;
+                local.1 += b;
+            }
         }
-        blobs.delete_missing(&live, grace_secs, dry_run)
+        let (n, b) = blobs.delete_missing(&live, grace_secs, dry_run)?;
+        Ok((n + local.0, b + local.1))
     }
 
     pub fn fork(&self, source: &str, name: &str) -> Result<ForkInfo> {

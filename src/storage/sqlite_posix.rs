@@ -64,6 +64,17 @@ pub struct ImportMeta {
     pub ctime_ns: i64,
 }
 
+/// `Connection::execute` with a cached prepared statement.
+fn exec<P: rusqlite::Params>(conn: &Connection, sql: &str, params: P) -> Result<usize> {
+    Ok(conn.prepare_cached(sql)?.execute(params)?)
+}
+
+/// SHA-256 of the empty string.
+const EMPTY_HASH: [u8; 32] = [
+    0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+    0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
+];
+
 fn not_found(what: impl std::fmt::Display) -> VfsError {
     VfsError::NotFound(PathBuf::from(what.to_string()))
 }
@@ -76,8 +87,31 @@ fn join(parent: &str, name: &str) -> String {
     }
 }
 
-/// Run `f` in an IMMEDIATE transaction on `conn`.
-fn in_tx<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+/// Run `f` atomically on `conn`. Without batching, in its own IMMEDIATE transaction. With
+/// batching (a mount), inside a savepoint of a long-running transaction that the mount commits
+/// every few milliseconds ([`SqliteBackend::commit_batch`]): one WAL commit then covers many
+/// operations instead of one each.
+fn in_tx<T>(
+    conn: &Connection,
+    batching: bool,
+    f: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
+    if batching {
+        if conn.is_autocommit() {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+        }
+        conn.execute_batch("SAVEPOINT op")?;
+        return match f(conn) {
+            Ok(v) => {
+                conn.execute_batch("RELEASE op")?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK TO op; RELEASE op");
+                Err(e)
+            }
+        };
+    }
     conn.execute_batch("BEGIN IMMEDIATE")?;
     match f(conn) {
         Ok(v) => {
@@ -130,6 +164,11 @@ fn touch_dir(conn: &Connection, id: i64, now: i64) -> Result<()> {
 }
 
 fn mark_fts_dirty(conn: &Connection) -> Result<()> {
+    let mut check =
+        conn.prepare_cached("SELECT 1 FROM settings WHERE key = 'fts_dirty' AND value = '1'")?;
+    if check.exists([])? {
+        return Ok(());
+    }
     let mut stmt = conn
         .prepare_cached("INSERT OR REPLACE INTO settings (key, value) VALUES ('fts_dirty', '1')")?;
     stmt.execute([])?;
@@ -156,7 +195,8 @@ fn rebuild_paths_below(conn: &Connection, id: i64, path: &str) -> Result<()> {
     };
     for (child, name, file_type) in children {
         let child_path = join(path, &name);
-        conn.execute(
+        exec(
+            conn,
             "INSERT OR REPLACE INTO paths (path, file_id) VALUES (?, ?)",
             params![child_path, child],
         )?;
@@ -173,6 +213,28 @@ impl SqliteBackend {
         self.private_writes.store(on, Ordering::Relaxed);
     }
 
+    /// Batch metadata writes into transactions committed by [`commit_batch`](Self::commit_batch)
+    /// (set by a mount, whose daemon is the vault's only writer while it runs).
+    pub fn set_batching(&self, on: bool) {
+        self.batching.store(on, Ordering::Relaxed);
+        if !on {
+            let _ = self.commit_batch();
+        }
+    }
+
+    fn batching(&self) -> bool {
+        self.batching.load(Ordering::Relaxed)
+    }
+
+    /// Commit the open batch transaction, if any.
+    pub fn commit_batch(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        if !conn.is_autocommit() {
+            conn.execute_batch("COMMIT")?;
+        }
+        Ok(())
+    }
+
     /// The table holding this vault's own blobs.
     fn local_blob_table(&self) -> &'static str {
         if self.is_shared() {
@@ -187,6 +249,8 @@ impl SqliteBackend {
         let conn = self.conn.lock().unwrap();
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_paths_file ON paths(file_id);
+             CREATE INDEX IF NOT EXISTS idx_files_parent_type ON files(parent_id, file_type);
+             DROP INDEX IF EXISTS idx_files_parent;
              CREATE INDEX IF NOT EXISTS idx_versions_hash ON file_versions(content_hash);
              CREATE INDEX IF NOT EXISTS idx_snapshot_files_hash ON snapshot_files(content_hash);
              CREATE INDEX IF NOT EXISTS idx_snapshot_versions_hash ON snapshot_versions(content_hash);",
@@ -263,7 +327,7 @@ impl SqliteBackend {
             None
         };
         let conn = self.conn.lock().unwrap();
-        in_tx(&conn, |conn| {
+        in_tx(&conn, self.batching(), |conn| {
             let parent_entry = dir_entry(conn, parent)?;
             let parent_path = path_of(conn, parent_entry.id)?;
             let path = join(&parent_path, name);
@@ -277,7 +341,8 @@ impl SqliteBackend {
                 NodeKind::Dir => (FileType::Directory, None, 0, None),
                 NodeKind::Symlink(t) => (FileType::Symlink, None, t.len() as i64, Some(t.clone())),
             };
-            conn.execute(
+            exec(
+                conn,
                 "INSERT INTO files (parent_id, name, file_type, content_hash, size, created_at,
                      modified_at, mode, uid, gid, mtime_ns, ctime_ns, atime_ns, link_target)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9, ?10, ?10, ?10, ?11)",
@@ -296,7 +361,8 @@ impl SqliteBackend {
                 ],
             )?;
             let id = conn.last_insert_rowid();
-            conn.execute(
+            exec(
+                conn,
                 "INSERT INTO paths (path, file_id) VALUES (?, ?)",
                 params![path, id],
             )?;
@@ -314,7 +380,7 @@ impl SqliteBackend {
     pub fn remove_node(&self, parent: i64, name: &str, dir: bool) -> Result<FileEntry> {
         let removed = {
             let conn = self.conn.lock().unwrap();
-            in_tx(&conn, |conn| {
+            in_tx(&conn, self.batching(), |conn| {
                 let entry = entry_by_name(conn, parent, name)?.ok_or_else(|| not_found(name))?;
                 match (dir, entry.is_dir()) {
                     (false, true) => return Err(VfsError::NotAFile(PathBuf::from(name))),
@@ -352,7 +418,8 @@ impl SqliteBackend {
                 rows
             };
             if !others.is_empty() {
-                conn.execute(
+                exec(
+                    conn,
                     "UPDATE files SET ctime_ns = ?1 WHERE ino = ?2",
                     params![now, entry.ino],
                 )?;
@@ -362,14 +429,16 @@ impl SqliteBackend {
                     let other =
                         entry_by_id(conn, others[0])?.ok_or_else(|| not_found(others[0]))?;
                     let other_path = path_of(conn, other.id)?;
-                    conn.execute("DELETE FROM paths WHERE file_id = ?", [other.id])?;
-                    conn.execute("DELETE FROM files WHERE id = ?", [other.id])?;
-                    conn.execute("DELETE FROM paths WHERE file_id = ?", [entry.id])?;
-                    conn.execute(
+                    exec(conn, "DELETE FROM paths WHERE file_id = ?", [other.id])?;
+                    exec(conn, "DELETE FROM files WHERE id = ?", [other.id])?;
+                    exec(conn, "DELETE FROM paths WHERE file_id = ?", [entry.id])?;
+                    exec(
+                        conn,
                         "UPDATE files SET parent_id = ?, name = ? WHERE id = ?",
                         params![other.parent_id, other.name, entry.id],
                     )?;
-                    conn.execute(
+                    exec(
+                        conn,
                         "INSERT INTO paths (path, file_id) VALUES (?, ?)",
                         params![other_path, entry.id],
                     )?;
@@ -377,9 +446,9 @@ impl SqliteBackend {
                 }
             }
         }
-        conn.execute("DELETE FROM paths WHERE file_id = ?", [entry.id])?;
-        conn.execute("DELETE FROM fts_content WHERE rowid = ?", [entry.id])?;
-        conn.execute("DELETE FROM files WHERE id = ?", [entry.id])?;
+        exec(conn, "DELETE FROM paths WHERE file_id = ?", [entry.id])?;
+        mark_fts_dirty(conn)?;
+        exec(conn, "DELETE FROM files WHERE id = ?", [entry.id])?;
         Ok(())
     }
 
@@ -395,7 +464,7 @@ impl SqliteBackend {
     ) -> Result<Option<FileEntry>> {
         let replaced = {
             let conn = self.conn.lock().unwrap();
-            in_tx(&conn, |conn| {
+            in_tx(&conn, self.batching(), |conn| {
                 let src = entry_by_name(conn, parent, name)?.ok_or_else(|| not_found(name))?;
                 let dst_dir = dir_entry(conn, new_parent)?;
                 if parent == new_parent && name == new_name {
@@ -434,12 +503,14 @@ impl SqliteBackend {
                 let old_path = path_of(conn, src.id)?;
                 let new_path = join(&path_of(conn, new_parent)?, new_name);
                 let now = now_ns();
-                conn.execute(
+                exec(
+                    conn,
                     "UPDATE files SET parent_id = ?, name = ?, ctime_ns = ? WHERE id = ?",
                     params![new_parent, new_name, now, src.id],
                 )?;
                 delete_paths_under(conn, &old_path)?;
-                conn.execute(
+                exec(
+                    conn,
                     "INSERT INTO paths (path, file_id) VALUES (?, ?)",
                     params![new_path, src.id],
                 )?;
@@ -464,7 +535,7 @@ impl SqliteBackend {
     /// entry (whose [`inode`](FileEntry::inode) is `ino`).
     pub fn link_node(&self, ino: i64, new_parent: i64, new_name: &str) -> Result<FileEntry> {
         let conn = self.conn.lock().unwrap();
-        in_tx(&conn, |conn| {
+        in_tx(&conn, self.batching(), |conn| {
             let src = entry_by_id(conn, ino)?.ok_or_else(|| not_found(format!("inode {ino}")))?;
             if src.is_dir() {
                 return Err(VfsError::PermissionDenied(
@@ -478,11 +549,13 @@ impl SqliteBackend {
             }
             let group = src.inode();
             let now = now_ns();
-            conn.execute(
+            exec(
+                conn,
                 "UPDATE files SET ino = ?1, ctime_ns = ?2 WHERE id = ?1 OR ino = ?1",
                 params![group, now],
             )?;
-            conn.execute(
+            exec(
+                conn,
                 "INSERT INTO files (parent_id, name, file_type, content_hash, size, created_at,
                      modified_at, mode, uid, gid, mtime_ns, ctime_ns, atime_ns, ino, link_target)
                  SELECT ?1, ?2, file_type, content_hash, size, created_at, modified_at, mode, uid,
@@ -491,7 +564,8 @@ impl SqliteBackend {
                 params![new_parent, new_name, group],
             )?;
             let id = conn.last_insert_rowid();
-            conn.execute(
+            exec(
+                conn,
                 "INSERT INTO paths (path, file_id) VALUES (?, ?)",
                 params![path, id],
             )?;
@@ -504,7 +578,7 @@ impl SqliteBackend {
     /// ctime. Returns the updated entry for `ino`.
     pub fn set_attrs(&self, ino: i64, change: &AttrChange) -> Result<FileEntry> {
         let conn = self.conn.lock().unwrap();
-        in_tx(&conn, |conn| {
+        in_tx(&conn, self.batching(), |conn| {
             let mut sets = vec!["ctime_ns = ?1".to_string()];
             let mut values: Vec<rusqlite::types::Value> = vec![now_ns().into()];
             let mut push = |col: &str, v: rusqlite::types::Value| {
@@ -533,7 +607,7 @@ impl SqliteBackend {
                 "UPDATE files SET {} WHERE id = ?{n} OR ino = ?{n}",
                 sets.join(", ")
             );
-            let changed = conn.execute(&sql, rusqlite::params_from_iter(values))?;
+            let changed = exec(conn, &sql, rusqlite::params_from_iter(values))?;
             if changed == 0 {
                 return Err(not_found(format!("inode {ino}")));
             }
@@ -554,9 +628,10 @@ impl SqliteBackend {
     ) -> Result<()> {
         let old = {
             let conn = self.conn.lock().unwrap();
-            in_tx(&conn, |conn| {
+            in_tx(&conn, self.batching(), |conn| {
                 let old = entry_by_id(conn, ino)?.ok_or_else(|| not_found(ino))?;
-                conn.execute(
+                exec(
+                    conn,
                     "UPDATE files SET content_hash = ?1, size = ?2, mtime_ns = ?3,
                          modified_at = ?4, ctime_ns = ?5
                      WHERE id = ?6 OR ino = ?6",
@@ -570,7 +645,7 @@ impl SqliteBackend {
                     ],
                 )?;
                 if history {
-                    conn.execute(
+                    exec(conn,
                         "INSERT INTO file_versions (file_id, version_number, content_hash, size, created_at)
                          SELECT ?1, COALESCE(MAX(version_number), 0) + 1, ?2, ?3, ?4
                          FROM file_versions WHERE file_id = ?1",
@@ -596,10 +671,15 @@ impl SqliteBackend {
 
     // ------------------------------------------------------------------ content
 
-    /// SHA-256 of empty content, stored once.
+    /// SHA-256 of empty content, stored once (and never reclaimed).
     fn ensure_empty_blob(&self) -> Result<[u8; 32]> {
+        if self.empty_blob_stored.load(Ordering::Relaxed) {
+            return Ok(EMPTY_HASH);
+        }
         let mut empty = std::io::Cursor::new(Vec::new());
-        self.store_blob(&mut empty, 0, None)
+        let h = self.store_blob(&mut empty, 0, None)?;
+        self.empty_blob_stored.store(true, Ordering::Relaxed);
+        Ok(h)
     }
 
     /// Store content read from `reader` (`size` bytes, from its current position) and return
@@ -705,6 +785,9 @@ impl SqliteBackend {
     /// more (files, versions, snapshots) and no open file has it pinned. Blobs in the shared
     /// store are left to store-wide GC.
     pub fn reclaim_if_unreferenced(&self, hash: &[u8; 32]) -> Result<()> {
+        if *hash == EMPTY_HASH {
+            return Ok(());
+        }
         if self.pins.lock().unwrap().contains_key(hash) {
             self.deferred_reclaim.lock().unwrap().insert(*hash);
             return Ok(());
@@ -719,7 +802,8 @@ impl SqliteBackend {
             |row| row.get(0),
         )?;
         if !referenced {
-            conn.execute(
+            exec(
+                &conn,
                 &format!("DELETE FROM {} WHERE hash = ?", self.local_blob_table()),
                 [hash.as_slice()],
             )?;
@@ -744,7 +828,11 @@ impl SqliteBackend {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         if !dry_run {
-            conn.execute(&format!("DELETE FROM local_blobs {where_clause}"), [])?;
+            exec(
+                &conn,
+                &format!("DELETE FROM local_blobs {where_clause}"),
+                [],
+            )?;
         }
         Ok((n as u64, bytes as u64))
     }
@@ -826,7 +914,8 @@ impl SqliteBackend {
         let secs = meta.mtime_ns.div_euclid(1_000_000_000);
         if let Some(e) = existing {
             if e.file_type == kind && kind == FileType::Directory {
-                conn.execute(
+                exec(
+                    &conn,
                     "UPDATE files SET mode = ?, mtime_ns = ?, ctime_ns = ?, atime_ns = ?,
                          modified_at = ? WHERE id = ?",
                     params![
@@ -841,7 +930,8 @@ impl SqliteBackend {
                 return Ok(e.id);
             }
             if e.file_type == kind && e.ino == 0 {
-                conn.execute(
+                exec(
+                    &conn,
                     "UPDATE files SET content_hash = ?, size = ?, mode = ?, mtime_ns = ?,
                          ctime_ns = ?, atime_ns = ?, modified_at = ?, link_target = ? WHERE id = ?",
                     params![
@@ -860,7 +950,8 @@ impl SqliteBackend {
             }
             Self::remove_subtree_locked(&conn, &e)?;
         }
-        conn.execute(
+        exec(
+            &conn,
             "INSERT INTO files (parent_id, name, file_type, content_hash, size, created_at,
                  modified_at, mode, mtime_ns, ctime_ns, atime_ns, link_target)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -880,7 +971,8 @@ impl SqliteBackend {
             ],
         )?;
         let id = conn.last_insert_rowid();
-        conn.execute(
+        exec(
+            &conn,
             "INSERT OR REPLACE INTO paths (path, file_id) VALUES (?, ?)",
             params![path, id],
         )?;
@@ -898,8 +990,13 @@ impl SqliteBackend {
             }
             Self::remove_subtree_locked(&conn, &e)?;
         }
-        conn.execute("UPDATE files SET ino = ?1 WHERE id = ?1 OR ino = ?1", [ino])?;
-        conn.execute(
+        exec(
+            &conn,
+            "UPDATE files SET ino = ?1 WHERE id = ?1 OR ino = ?1",
+            [ino],
+        )?;
+        exec(
+            &conn,
             "INSERT INTO files (parent_id, name, file_type, content_hash, size, created_at,
                  modified_at, mode, uid, gid, mtime_ns, ctime_ns, atime_ns, ino, link_target)
              SELECT ?1, ?2, file_type, content_hash, size, created_at, modified_at, mode, uid,
@@ -908,7 +1005,8 @@ impl SqliteBackend {
             params![parent, name, ino],
         )?;
         let id = conn.last_insert_rowid();
-        conn.execute(
+        exec(
+            &conn,
             "INSERT OR REPLACE INTO paths (path, file_id) VALUES (?, ?)",
             params![path, id],
         )?;

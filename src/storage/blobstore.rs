@@ -284,17 +284,20 @@ pub(crate) fn blob_put_streaming(
     conn.execute_batch("SAVEPOINT blob_put")?;
     let result = (|| -> Result<()> {
         if with_created_at {
-            conn.execute(
-                &format!(
-                    "INSERT INTO {table} (hash, data, size, created_at) VALUES (?, zeroblob(?), ?, ?)"
-                ),
-                params![hash.as_slice(), size as i64, size as i64, Utc::now().timestamp()],
-            )?;
+            conn.prepare_cached(&format!(
+                "INSERT INTO {table} (hash, data, size, created_at) VALUES (?, zeroblob(?), ?, ?)"
+            ))?
+            .execute(params![
+                hash.as_slice(),
+                size as i64,
+                size as i64,
+                Utc::now().timestamp()
+            ])?;
         } else {
-            conn.execute(
-                &format!("INSERT INTO {table} (hash, data, size) VALUES (?, zeroblob(?), ?)"),
-                params![hash.as_slice(), size as i64, size as i64],
-            )?;
+            conn.prepare_cached(&format!(
+                "INSERT INTO {table} (hash, data, size) VALUES (?, zeroblob(?), ?)"
+            ))?
+            .execute(params![hash.as_slice(), size as i64, size as i64])?;
         }
         let rowid = conn.last_insert_rowid();
         let mut blob = conn.blob_open(rusqlite::DatabaseName::Main, table, "data", rowid, false)?;

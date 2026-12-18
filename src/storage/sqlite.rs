@@ -48,6 +48,9 @@ pub struct SqliteBackend {
     /// goes away while it is pinned is reclaimed when it is unpinned.
     pins: Mutex<HashMap<[u8; 32], u32>>,
     deferred_reclaim: Mutex<HashSet<[u8; 32]>>,
+    /// Group metadata writes into periodically committed transactions (a mount).
+    batching: AtomicBool,
+    empty_blob_stored: AtomicBool,
 }
 
 impl SqliteBackend {
@@ -110,6 +113,8 @@ impl SqliteBackend {
             private_writes: AtomicBool::new(false),
             pins: Mutex::new(HashMap::new()),
             deferred_reclaim: Mutex::new(HashSet::new()),
+            batching: AtomicBool::new(false),
+            empty_blob_stored: AtomicBool::new(false),
         };
 
         // Initialize schema if needed
