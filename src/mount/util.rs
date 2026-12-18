@@ -35,19 +35,27 @@ pub fn unmount_path(mountpoint: &Path, lazy: bool) -> Result<()> {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        let result = cmd
-            .arg(mountpoint)
-            .output()
-            .map_err(|e| VfsError::Internal(format!("failed to run unmount helper: {}", e)))?;
-
-        if result.status.success() {
-            Ok(())
-        } else {
+        cmd.arg(mountpoint);
+        // A file manager or indexer that briefly looks at a new mount makes it busy; retry
+        // for a couple of seconds before giving up.
+        let mut attempt = 0;
+        loop {
+            let result = cmd
+                .output()
+                .map_err(|e| VfsError::Internal(format!("failed to run unmount helper: {}", e)))?;
+            if result.status.success() {
+                return Ok(());
+            }
             let stderr = String::from_utf8_lossy(&result.stderr);
-            Err(VfsError::Internal(format!(
+            attempt += 1;
+            if attempt < 10 && stderr.contains("busy") {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                continue;
+            }
+            return Err(VfsError::Internal(format!(
                 "unmount failed: {}",
                 stderr.trim()
-            )))
+            )));
         }
     }
 }
