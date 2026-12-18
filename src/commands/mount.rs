@@ -327,6 +327,46 @@ fn ensure_scratch_links(db: &SqliteBackend, paths: &[String]) -> Result<()> {
                 db.create_node(parent, name, NodeKind::Symlink(target), 0o777, None, None)?;
             }
         }
+        exclude_from_git(db, rel)?;
     }
+    Ok(())
+}
+
+/// Add `/<rel>` to the vault's `.git/info/exclude`, if the vault holds a git checkout, so the
+/// scratch symlink does not show up as untracked (a `target/` pattern only matches directories).
+fn exclude_from_git(db: &SqliteBackend, rel: &str) -> Result<()> {
+    let Some(git) = db.lookup(1, ".git")? else {
+        return Ok(());
+    };
+    if !git.is_dir() {
+        return Ok(());
+    }
+    let info = match db.lookup(git.id, "info")? {
+        Some(e) if e.is_dir() => e,
+        Some(_) => return Ok(()),
+        None => db.create_node(git.id, "info", NodeKind::Dir, 0o755, None, None)?,
+    };
+    let file = match db.lookup(info.id, "exclude")? {
+        Some(e) if e.is_file() => e,
+        Some(_) => return Ok(()),
+        None => db.create_node(info.id, "exclude", NodeKind::File, 0o644, None, None)?,
+    };
+    let mut content = vec![0u8; file.size as usize];
+    if let Some(hash) = &file.content_hash {
+        let n = db.read_blob_at(hash, 0, &mut content)?;
+        content.truncate(n);
+    }
+    let line = format!("/{rel}");
+    let text = String::from_utf8_lossy(&content);
+    if text.lines().any(|l| l.trim() == line) {
+        return Ok(());
+    }
+    if !content.is_empty() && !content.ends_with(b"\n") {
+        content.push(b'\n');
+    }
+    content.extend_from_slice(format!("# avfs scratch (outside the vault)\n{line}\n").as_bytes());
+    let size = content.len() as u64;
+    let hash = db.store_blob(&mut std::io::Cursor::new(content), size, None)?;
+    db.set_content(file.inode(), &hash, size, crate::storage::now_ns(), false)?;
     Ok(())
 }

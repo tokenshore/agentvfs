@@ -1168,11 +1168,25 @@ impl Filesystem for VfsFilesystem {
         };
         let mut i = offset.max(0) as usize;
         loop {
+            // The listing was taken at opendir; attributes must be current, or the kernel
+            // would cache a size from before writes that finished since (rustc reads a dir
+            // while other rustc processes write object files into it).
+            let fresh;
             let (entry, name): (&FileEntry, &OsStr) = match i {
                 0 => (&dir, OsStr::new(".")),
                 1 => (&parent, OsStr::new("..")),
                 n => match children.get(n - 2) {
-                    Some(c) => (c, OsStr::from_bytes(c.name.as_bytes())),
+                    Some(c) => match tryr!(reply, self.db().entry(c.id)) {
+                        Some(e) if e.name == c.name && e.parent_id == c.parent_id => {
+                            fresh = e;
+                            (&fresh, OsStr::from_bytes(c.name.as_bytes()))
+                        }
+                        // Removed or renamed since opendir: leave it out.
+                        _ => {
+                            i += 1;
+                            continue;
+                        }
+                    },
                     None => break,
                 },
             };
