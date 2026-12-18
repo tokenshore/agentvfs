@@ -256,6 +256,7 @@ fn find_recursive(
                 file_type: match file_type {
                     FileType::File => "file".to_string(),
                     FileType::Symlink => "symlink".to_string(),
+                    FileType::Special => "special".to_string(),
                     FileType::Directory => "directory".to_string(),
                 },
                 size: entry.size,

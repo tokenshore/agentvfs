@@ -756,16 +756,21 @@ impl Filesystem for VfsFilesystem {
             return;
         }
         let name = name_or_reply!(reply, name);
-        if mode & libc::S_IFMT != libc::S_IFREG && mode & libc::S_IFMT != 0 {
-            // FIFOs, sockets and device nodes cannot be stored in a vault.
-            reply.error(libc::EOPNOTSUPP);
-            return;
-        }
+        let kind = match mode & libc::S_IFMT {
+            0 | libc::S_IFREG => NodeKind::File,
+            // The kernel implements FIFOs and sockets itself; the vault only records the node.
+            t @ (libc::S_IFIFO | libc::S_IFSOCK) => NodeKind::Special(t),
+            // Device nodes (root only; user FUSE mounts are nodev anyway).
+            _ => {
+                reply.error(libc::EOPNOTSUPP);
+                return;
+            }
+        };
         let (uid, gid) = self.owner(req);
         let entry = tryr!(
             reply,
             self.db()
-                .create_node(parent as i64, name, NodeKind::File, mode & 0o7777, uid, gid)
+                .create_node(parent as i64, name, kind, mode & 0o7777, uid, gid)
         );
         self.reply_entry(reply, &entry);
     }
@@ -1192,6 +1197,7 @@ impl Filesystem for VfsFilesystem {
                         match c.file_type {
                             crate::fs::FileType::Directory => fuser::FileType::Directory,
                             crate::fs::FileType::Symlink => fuser::FileType::Symlink,
+                            crate::fs::FileType::Special => super::attr::special_kind(c.mode),
                             crate::fs::FileType::File => fuser::FileType::RegularFile,
                         },
                         OsStr::from_bytes(c.name.as_bytes()),

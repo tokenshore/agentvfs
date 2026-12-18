@@ -42,6 +42,7 @@ impl From<&TreeNode> for TreeJsonNode {
                 FileType::Directory => "directory".to_string(),
                 FileType::File => "file".to_string(),
                 FileType::Symlink => "symlink".to_string(),
+                FileType::Special => "special".to_string(),
             },
             size: if node.file_type.is_file() {
                 Some(node.size)

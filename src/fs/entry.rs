@@ -13,6 +13,9 @@ pub enum FileType {
     Directory = 1,
     /// Symbolic link (target in [`FileEntry::link_target`]).
     Symlink = 2,
+    /// FIFO or Unix socket created inside a mount. The `S_IFMT` bits are kept in
+    /// [`FileEntry::mode`]; there is no content.
+    Special = 3,
 }
 
 impl FileType {
@@ -22,6 +25,7 @@ impl FileType {
             0 => Some(FileType::File),
             1 => Some(FileType::Directory),
             2 => Some(FileType::Symlink),
+            3 => Some(FileType::Special),
             _ => None,
         }
     }
@@ -52,6 +56,7 @@ impl FileType {
             FileType::File => "file",
             FileType::Directory => "directory",
             FileType::Symlink => "symlink",
+            FileType::Special => "special",
         }
     }
 }
@@ -82,7 +87,8 @@ pub struct FileEntry {
     pub created_at: DateTime<Utc>,
     /// Last modification timestamp (nanosecond precision on SQLite vaults).
     pub modified_at: DateTime<Utc>,
-    /// Permission bits (`0o7777`), or 0 for the type default (0644 files, 0755 dirs).
+    /// Permission bits (`0o7777`), with the `S_IFMT` type bits on SQLite vaults; 0 means the
+    /// type default (0644 files, 0755 dirs) for entries stored before modes were.
     #[serde(default)]
     pub mode: u32,
     /// Owner, or `None` for "whoever mounts the vault".
@@ -112,7 +118,7 @@ impl FileEntry {
             FileType::Symlink => SYMLINK_MODE,
             _ if self.mode != 0 => self.mode & 0o7777,
             FileType::Directory => DEFAULT_DIR_MODE,
-            FileType::File => DEFAULT_FILE_MODE,
+            FileType::File | FileType::Special => DEFAULT_FILE_MODE,
         }
     }
 

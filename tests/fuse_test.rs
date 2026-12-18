@@ -203,6 +203,18 @@ fn symlinks_hardlinks_modes_and_times() {
         0o640 & !umask()
     );
 
+    // mode 0 is a real mode, not "unset"
+    drop(
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o000)
+            .open(m.p("no-access"))
+            .unwrap(),
+    );
+    assert_eq!(fs::metadata(m.p("no-access")).unwrap().mode() & 0o7777, 0);
+
     // uid/gid default to the mounting user
     let md = fs::metadata(m.p("private")).unwrap();
     assert_eq!(md.uid(), unsafe { libc::getuid() });
@@ -762,4 +774,41 @@ fn readonly_mount_rejects_writes() {
     assert_eq!(fs::read(m.p("f")).unwrap(), b"data");
     let err = fs::write(m.p("g"), b"x").unwrap_err();
     assert_eq!(err.raw_os_error(), Some(libc::EROFS));
+}
+
+#[test]
+fn fifos_and_sockets() {
+    require_fuse!();
+    let env = Env::new();
+    env.vault("v");
+    let m = env.mount("v", &[]);
+    let fifo = m.p("pipe");
+    assert_eq!(unsafe { libc::mkfifo(cstr(&fifo).as_ptr(), 0o640) }, 0);
+    let md = fs::symlink_metadata(&fifo).unwrap();
+    assert!(std::os::unix::fs::FileTypeExt::is_fifo(&md.file_type()));
+    assert_eq!(md.mode() & 0o777, 0o640 & !umask());
+    fs::set_permissions(&fifo, fs::Permissions::from_mode(0o600)).unwrap();
+    let md = fs::symlink_metadata(&fifo).unwrap();
+    assert!(std::os::unix::fs::FileTypeExt::is_fifo(&md.file_type()));
+    assert_eq!(md.mode() & 0o777, 0o600);
+    // data flows through the kernel pipe
+    let writer = {
+        let fifo = fifo.clone();
+        std::thread::spawn(move || fs::write(fifo, b"through the pipe").unwrap())
+    };
+    assert_eq!(fs::read(&fifo).unwrap(), b"through the pipe");
+    writer.join().unwrap();
+
+    let sock = m.p("agent.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let md = fs::symlink_metadata(&sock).unwrap();
+    assert!(std::os::unix::fs::FileTypeExt::is_socket(&md.file_type()));
+    let mut c = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+    let (mut s, _) = listener.accept().unwrap();
+    c.write_all(b"ping").unwrap();
+    let mut b = [0u8; 4];
+    s.read_exact(&mut b).unwrap();
+    assert_eq!(&b, b"ping");
+    fs::remove_file(&sock).unwrap();
+    fs::remove_file(&fifo).unwrap();
 }

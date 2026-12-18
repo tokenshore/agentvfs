@@ -40,6 +40,19 @@ pub enum NodeKind {
     Dir,
     /// Symbolic link to the given target.
     Symlink(String),
+    /// FIFO or socket; the argument is its `S_IFMT` type bits.
+    Special(u32),
+}
+
+/// `S_IFMT` bits stored with a mode. Besides recording the type of special files, they mark the
+/// permission bits as explicit, so a mode of 0 (`open(..., O_CREAT, 0)`) is not mistaken for an
+/// entry from before modes were stored.
+fn type_marker(kind: FileType) -> u32 {
+    match kind {
+        FileType::Directory => libc::S_IFDIR,
+        FileType::Symlink => libc::S_IFLNK,
+        FileType::File | FileType::Special => libc::S_IFREG,
+    }
 }
 
 /// Attribute changes for [`SqliteBackend::set_attrs`]. `None` leaves a field alone.
@@ -342,6 +355,11 @@ impl SqliteBackend {
                 NodeKind::File => (FileType::File, empty.map(|h| h.to_vec()), 0i64, None),
                 NodeKind::Dir => (FileType::Directory, None, 0, None),
                 NodeKind::Symlink(t) => (FileType::Symlink, None, t.len() as i64, Some(t.clone())),
+                NodeKind::Special(_) => (FileType::Special, None, 0, None),
+            };
+            let type_bits = match &kind {
+                NodeKind::Special(bits) => bits & 0o170000,
+                _ => type_marker(file_type),
             };
             exec(
                 conn,
@@ -355,7 +373,7 @@ impl SqliteBackend {
                     hash,
                     size,
                     secs,
-                    (mode & 0o7777) as i64,
+                    ((mode & 0o7777) | type_bits) as i64,
                     uid.map(|v| v as i64),
                     gid.map(|v| v as i64),
                     now,
@@ -583,25 +601,30 @@ impl SqliteBackend {
         in_tx(&conn, self.batching(), |conn| {
             let mut sets = vec!["ctime_ns = ?1".to_string()];
             let mut values: Vec<rusqlite::types::Value> = vec![now_ns().into()];
-            let mut push = |col: &str, v: rusqlite::types::Value| {
+            // `set` is an assignment with one `?` for the value
+            let mut push = |set: &str, v: rusqlite::types::Value| {
                 values.push(v);
-                sets.push(format!("{col} = ?{}", values.len()));
+                sets.push(set.replace('?', &format!("?{}", values.len())));
             };
             if let Some(mode) = change.mode {
-                push("mode", ((mode & 0o7777) as i64).into());
+                // keep the S_IFMT bits of special files
+                push(
+                    "mode = (CASE WHEN mode & ~4095 = 0 THEN 32768 ELSE mode & ~4095 END) | ?",
+                    ((mode & 0o7777) as i64).into(),
+                );
             }
             if let Some(uid) = change.uid {
-                push("uid", uid.map(|v| v as i64).into());
+                push("uid = ?", uid.map(|v| v as i64).into());
             }
             if let Some(gid) = change.gid {
-                push("gid", gid.map(|v| v as i64).into());
+                push("gid = ?", gid.map(|v| v as i64).into());
             }
             if let Some(atime) = change.atime_ns {
-                push("atime_ns", atime.into());
+                push("atime_ns = ?", atime.into());
             }
             if let Some(mtime) = change.mtime_ns {
-                push("mtime_ns", mtime.into());
-                push("modified_at", mtime.div_euclid(1_000_000_000).into());
+                push("mtime_ns = ?", mtime.into());
+                push("modified_at = ?", mtime.div_euclid(1_000_000_000).into());
             }
             values.push(ino.into());
             let n = values.len();
@@ -943,6 +966,7 @@ impl SqliteBackend {
             _ => (None, 0),
         };
         let secs = meta.mtime_ns.div_euclid(1_000_000_000);
+        let mode = (meta.mode & 0o7777) | type_marker(kind);
         if let Some(e) = existing {
             if e.file_type == kind && kind == FileType::Directory {
                 exec(
@@ -950,7 +974,7 @@ impl SqliteBackend {
                     "UPDATE files SET mode = ?, mtime_ns = ?, ctime_ns = ?, atime_ns = ?,
                          modified_at = ? WHERE id = ?",
                     params![
-                        meta.mode as i64,
+                        mode as i64,
                         meta.mtime_ns,
                         meta.ctime_ns,
                         meta.atime_ns,
@@ -968,7 +992,7 @@ impl SqliteBackend {
                     params![
                         hash,
                         size,
-                        meta.mode as i64,
+                        mode as i64,
                         meta.mtime_ns,
                         meta.ctime_ns,
                         meta.atime_ns,
@@ -994,7 +1018,7 @@ impl SqliteBackend {
                 size,
                 chrono::Utc::now().timestamp(),
                 secs,
-                meta.mode as i64,
+                mode as i64,
                 meta.mtime_ns,
                 meta.ctime_ns,
                 meta.atime_ns,

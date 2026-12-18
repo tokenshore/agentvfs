@@ -24,6 +24,7 @@ pub fn entry_to_attr(
         FileType::Directory => fuser::FileType::Directory,
         FileType::File => fuser::FileType::RegularFile,
         FileType::Symlink => fuser::FileType::Symlink,
+        FileType::Special => special_kind(entry.mode),
     };
     let size = size.unwrap_or(entry.size);
     let mtime = mtime.unwrap_or_else(|| to_system_time(&entry.modified_at));
@@ -43,6 +44,16 @@ pub fn entry_to_attr(
         rdev: 0,
         blksize: BLOCK_SIZE,
         flags: 0,
+    }
+}
+
+/// FUSE file type for a [`FileType::Special`] entry, from the `S_IFMT` bits of its mode.
+pub fn special_kind(mode: u32) -> fuser::FileType {
+    match mode & libc::S_IFMT {
+        libc::S_IFSOCK => fuser::FileType::Socket,
+        libc::S_IFCHR => fuser::FileType::CharDevice,
+        libc::S_IFBLK => fuser::FileType::BlockDevice,
+        _ => fuser::FileType::NamedPipe,
     }
 }
 
