@@ -1,0 +1,18 @@
+date: 2026-12-18T15:12:20Z
+cpu: 12th Gen Intel(R) Core(TM) i9-12950HX (24 threads)
+ram: 62 GiB
+kernel: 7.0.0-44-generic
+fs: ext4 rw,relatime
+git: git version 2.53.0
+node: v26.7.0 npm: 11.19.0
+rustc: rustc 1.97.1 (8bab26f4f 2026-07-14)
+cargo: cargo 1.97.1 (c980f4866 2026-06-30)
+sccache: not installed
+hyperfine: not installed
+ripgrep: ripgrep 15.1.0 (rev af60c2de9d)
+fuse-overlayfs: fuse-overlayfs: version 1.13-dev
+fusermount3: fusermount3 version: 3.18.2
+agentvfs: 9a206890ceb46016f33530a1544cd3880dc1db04 (avfs 0.1.8)
+js repo: /home/sarkar/Code/tokenshore-dev/console-tokenshore-dev @ 83d9a68 (57 tracked files)
+rs repo: /home/sarkar/Code/tokenshore-dev/api-tokenshore-dev @ f8bacf2 (164 tracked files)
+reps: 3  methods: wt-cold,wt-shared,wt-sparse,avfs,avfs-full,overlay,cp

@@ -33,7 +33,7 @@
 #   --js-edit FILE        file to edit for the incremental rebuild (default: src/pages/index.astro)
 #   --reps N              repetitions per method (default: 3)
 #   --methods LIST        comma list (default: wt-cold,wt-shared,wt-sparse,avfs,avfs-full,overlay,cp)
-#   --avfs BIN            avfs binary built with --features fuse (default: build into the work dir)
+#   --avfs BIN            avfs binary with mount support (default: build into the work dir)
 #   --work DIR            scratch dir; must not exist (default: mktemp -d)
 #   --out DIR             where CSV/logs go (default: ./bench-results)
 #   --no-probes           skip the agentvfs correctness probes

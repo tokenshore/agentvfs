@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Summarise agents-vs-worktrees.csv (from bench-agents-vs-worktrees.sh) as Markdown tables.
 
-Usage: scripts/bench-agents-vs-worktrees-report.py <agents-vs-worktrees.csv> [--before OLD.csv]
+Usage: scripts/bench-agents-vs-worktrees-report.py <agents-vs-worktrees.csv>
+           [--before OLD.csv] [--compare LABEL=CSV ...]
 
 With --before, also prints a before/after table for the agentvfs rows (`avfs` in OLD.csv against
-`avfs` and `avfs-full` in the new CSV).
+`avfs` and `avfs-full` in the new CSV). Each --compare (repeatable, in order) adds the `avfs` and
+`avfs-full` rows of another earlier run to that table, labelled LABEL.
 
 Each cell is the median over reps, with min-max when the spread is at least 10% of the median.
 Disk is shown in MiB; isolation cells show the value seen in every rep.
@@ -64,10 +66,12 @@ def load(path):
     return data, setup
 
 
-def before_after(old, new):
+def before_after(old, new, compare=()):
     cols = TIME_COLS + DISK_COLS
     for repo in ("js", "rs"):
-        rows = [("before: avfs", old.get((repo, "avfs")))]
+        rows = [("before: avfs", old.get((repo, "avfs")))] if old else []
+        for label, d in compare:
+            rows += [(f"{label}: {m}", d.get((repo, m))) for m in ("avfs", "avfs-full")]
         rows += [(f"after: {m}", new.get((repo, m))) for m in ("avfs", "avfs-full")]
         rows = [(label, d) for label, d in rows if d]
         if len(rows) < 2:
@@ -84,7 +88,7 @@ def before_after(old, new):
         print()
 
 
-def main(path, before=None):
+def main(path, before=None, compare=()):
     data, setup = load(path)
 
     for repo in ("js", "rs"):
@@ -117,9 +121,9 @@ def main(path, before=None):
             print(f"| {m} | " + " | ".join(cells) + " |")
         print()
 
-
-    if before:
-        before_after(load(before)[0], data)
+    if before or compare:
+        old = load(before)[0] if before else None
+        before_after(old, data, [(label, load(p)[0]) for label, p in compare])
 
 
 if __name__ == "__main__":
@@ -129,6 +133,12 @@ if __name__ == "__main__":
         i = args.index("--before")
         before = args[i + 1]
         del args[i : i + 2]
+    compare = []
+    while "--compare" in args:
+        i = args.index("--compare")
+        label, _, p = args[i + 1].partition("=")
+        compare.append((label, p))
+        del args[i : i + 2]
     if len(args) != 1:
         sys.exit(__doc__)
-    main(args[0], before)
+    main(args[0], before, compare)
