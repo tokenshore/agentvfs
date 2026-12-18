@@ -13,6 +13,7 @@ mod sled;
 #[cfg(feature = "lmdb-backend")]
 mod lmdb;
 
+#[cfg(all(feature = "fuse", unix))]
 pub(crate) use blobstore::hash_reader;
 pub use blobstore::BlobStore;
 pub(crate) use sqlite::now_ns;

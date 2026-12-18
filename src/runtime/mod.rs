@@ -3,9 +3,9 @@
 pub mod change_summary;
 pub mod checkpoint;
 pub mod execution;
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 pub mod mount_session;
 pub mod policy;
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 pub mod proxy;
 pub mod workspace;

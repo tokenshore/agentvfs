@@ -68,13 +68,17 @@ tempfile = "3"
 rustyline = "17"
 shlex = "1"
 
-# FUSE filesystem (optional)
-fuser = { version = "0.21", optional = true }
 libc = { version = "0.2" }
 
+# FUSE filesystem (Linux and macOS; on by default through the `fuse` feature)
+[target.'cfg(unix)'.dependencies]
+fuser = { version = "0.21", optional = true }
+
 [features]
-default = []
-fuse = ["fuser"]
+default = ["fuse"]
+# Mount support (`avfs mount`, `unmount`, `status`, `proxy`). On by default; a no-op on
+# Windows. Build without it with `--no-default-features`.
+fuse = ["dep:fuser"]
 sled-backend = ["sled", "tantivy"]
 lmdb-backend = ["heed", "tantivy"]
 

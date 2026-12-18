@@ -61,11 +61,11 @@ const ALIAS_COMMANDS: &[&str] = &[
     "checkpoint",
     "vault",
     "shell",
-    #[cfg(feature = "fuse")]
+    #[cfg(all(feature = "fuse", unix))]
     "mount",
-    #[cfg(feature = "fuse")]
+    #[cfg(all(feature = "fuse", unix))]
     "unmount",
-    #[cfg(feature = "fuse")]
+    #[cfg(all(feature = "fuse", unix))]
     "proxy",
 ];
 

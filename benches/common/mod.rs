@@ -123,21 +123,21 @@ impl VaultPool {
 // FUSE Test Vault (requires fuse feature)
 // ============================================================================
 
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 use agentvfs::mount::VfsFilesystem;
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 use fuser::MountOption;
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 use std::path::Path;
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 use std::process::Command;
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 use std::thread;
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 use std::time::Duration;
 
 /// FUSE-mounted test vault with automatic mount/unmount.
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 pub struct FuseTestVault {
     /// Path to the mountpoint directory.
     pub mountpoint: PathBuf,
@@ -147,7 +147,7 @@ pub struct FuseTestVault {
     _mount_thread: Option<thread::JoinHandle<()>>,
 }
 
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 impl FuseTestVault {
     /// Create a new FUSE-mounted test vault.
     pub fn new(backend_type: BackendType) -> Self {
@@ -213,7 +213,7 @@ impl FuseTestVault {
     }
 }
 
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 impl Drop for FuseTestVault {
     fn drop(&mut self) {
         // Unmount the filesystem

@@ -81,7 +81,7 @@ In more detail:
 ## Current Limits
 
 - The runtime does not try to observe every subprocess launched from inside scripts.
-- FUSE-backed runtime pieces remain feature-gated behind `--features fuse`.
+- FUSE-backed runtime pieces are gated behind the `fuse` feature, which is on by default on Unix (`--no-default-features` builds without them; Windows builds never include them).
 - LMDB and Sled backends do not yet have atomic transaction wrappers (SQLite is recommended for production).
 
 ## Reference
