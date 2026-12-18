@@ -115,10 +115,11 @@ fn in_tx<T>(
         if conn.is_autocommit() {
             conn.execute_batch("BEGIN IMMEDIATE")?;
         }
-        conn.execute_batch("SAVEPOINT op")?;
+        // Cached statements: a mount runs these around every operation.
+        exec(conn, "SAVEPOINT op", [])?;
         return match f(conn) {
             Ok(v) => {
-                conn.execute_batch("RELEASE op")?;
+                exec(conn, "RELEASE op", [])?;
                 Ok(v)
             }
             Err(e) => {
@@ -239,6 +240,19 @@ impl SqliteBackend {
 
     fn batching(&self) -> bool {
         self.batching.load(Ordering::Relaxed)
+    }
+
+    /// Set the WAL auto-checkpoint threshold (pages) of the main connection.
+    pub fn set_wal_autocheckpoint(&self, pages: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.pragma_update(None, "wal_autocheckpoint", pages)?;
+        Ok(())
+    }
+
+    /// Copy committed WAL frames into the vault file without blocking this backend's main
+    /// connection (a passive checkpoint on a separate connection).
+    pub fn checkpoint_passive(&self) -> Result<()> {
+        self.readers.checkpoint()
     }
 
     /// Commit the open batch transaction, if any.
@@ -744,6 +758,41 @@ impl SqliteBackend {
         Ok(hash)
     }
 
+    /// Store `data` (small content held in memory) and return its hash. Like
+    /// [`store_blob`](Self::store_blob), without the streaming passes. If `hash` is given, it
+    /// must be the SHA-256 of `data`.
+    pub fn store_blob_bytes(&self, data: &[u8], hash: Option<[u8; 32]>) -> Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let hash: [u8; 32] = hash.unwrap_or_else(|| Sha256::digest(data).into());
+        if data.is_empty() {
+            return self.ensure_empty_blob();
+        }
+        let private = self.private_writes.load(Ordering::Relaxed);
+        let conn = self.conn.lock().unwrap();
+        if blob_len(&conn, self.local_blob_table(), &hash)?.is_some() {
+            return Ok(hash);
+        }
+        if let Some(blobs) = &self.blobs {
+            if blobs.len_of(&hash)?.is_some() {
+                return Ok(hash);
+            }
+            if !private {
+                drop(conn);
+                blobs.put_from_reader(&hash, &mut &data[..], data.len() as u64)?;
+                return Ok(hash);
+            }
+        }
+        exec(
+            &conn,
+            &format!(
+                "INSERT OR IGNORE INTO {} (hash, data, size) VALUES (?, ?, ?)",
+                self.local_blob_table()
+            ),
+            params![hash.as_slice(), data, data.len() as i64],
+        )?;
+        Ok(hash)
+    }
+
     /// Size of a stored blob, looking in this vault's own table, then the shared store.
     pub fn blob_size(&self, hash: &[u8; 32]) -> Result<Option<u64>> {
         {
@@ -760,14 +809,22 @@ impl SqliteBackend {
 
     /// Ranged read of a blob: up to `buf.len()` bytes from `offset`. Returns bytes read.
     pub fn read_blob_at(&self, hash: &[u8; 32], offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let table = self.local_blob_table();
+        if let Some(n) = self
+            .readers
+            .with(|c| blob_read_at(c, table, hash, offset, buf))?
         {
-            let conn = self.conn.lock().unwrap();
-            if let Some(n) = blob_read_at(&conn, self.local_blob_table(), hash, offset, buf)? {
-                return Ok(n);
-            }
+            return Ok(n);
         }
         if let Some(blobs) = &self.blobs {
             if let Some(n) = blobs.read_at(hash, offset, buf)? {
+                return Ok(n);
+            }
+        }
+        {
+            // Stored in the open batch transaction, not committed yet.
+            let conn = self.conn.lock().unwrap();
+            if let Some(n) = blob_read_at(&conn, table, hash, offset, buf)? {
                 return Ok(n);
             }
         }
@@ -787,16 +844,22 @@ impl SqliteBackend {
         len: u64,
         out: &std::fs::File,
     ) -> Result<u64> {
+        let table = self.local_blob_table();
+        if let Some(n) = self
+            .readers
+            .with(|c| blob_copy_range(c, table, hash, offset, len, out))?
         {
-            let conn = self.conn.lock().unwrap();
-            if let Some(n) =
-                blob_copy_range(&conn, self.local_blob_table(), hash, offset, len, out)?
-            {
-                return Ok(n);
-            }
+            return Ok(n);
         }
         if let Some(blobs) = &self.blobs {
             if let Some(n) = blobs.copy_range(hash, offset, len, out)? {
+                return Ok(n);
+            }
+        }
+        {
+            // Stored in the open batch transaction, not committed yet.
+            let conn = self.conn.lock().unwrap();
+            if let Some(n) = blob_copy_range(&conn, table, hash, offset, len, out)? {
                 return Ok(n);
             }
         }
@@ -847,14 +910,14 @@ impl SqliteBackend {
             return Ok(());
         }
         let conn = self.conn.lock().unwrap();
-        let referenced: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM files WHERE content_hash = ?1)
-                 OR EXISTS(SELECT 1 FROM file_versions WHERE content_hash = ?1)
-                 OR EXISTS(SELECT 1 FROM snapshot_files WHERE content_hash = ?1)
-                 OR EXISTS(SELECT 1 FROM snapshot_versions WHERE content_hash = ?1)",
-            [hash.as_slice()],
-            |row| row.get(0),
-        )?;
+        let referenced: bool = conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM files WHERE content_hash = ?1)
+                     OR EXISTS(SELECT 1 FROM file_versions WHERE content_hash = ?1)
+                     OR EXISTS(SELECT 1 FROM snapshot_files WHERE content_hash = ?1)
+                     OR EXISTS(SELECT 1 FROM snapshot_versions WHERE content_hash = ?1)",
+            )?
+            .query_row([hash.as_slice()], |row| row.get(0))?;
         if !referenced {
             exec(
                 &conn,
@@ -895,7 +958,10 @@ impl SqliteBackend {
     /// process) commits to the vault.
     pub fn data_version(&self) -> Result<i64> {
         let conn = self.conn.lock().unwrap();
-        Ok(conn.query_row("PRAGMA data_version", [], |row| row.get(0))?)
+        let v = conn
+            .prepare_cached("PRAGMA data_version")?
+            .query_row([], |row| row.get(0))?;
+        Ok(v)
     }
 
     /// Return free pages to the filesystem (cheap no-op unless the vault uses incremental

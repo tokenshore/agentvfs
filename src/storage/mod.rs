@@ -4,6 +4,7 @@
 //! (SQLite, Sled, LMDB, etc.). Each backend implements its native concurrency model.
 
 mod blobstore;
+mod readers;
 mod sqlite;
 
 #[cfg(feature = "sled-backend")]
@@ -12,6 +13,7 @@ mod sled;
 #[cfg(feature = "lmdb-backend")]
 mod lmdb;
 
+pub(crate) use blobstore::hash_reader;
 pub use blobstore::BlobStore;
 pub(crate) use sqlite::now_ns;
 pub use sqlite::{

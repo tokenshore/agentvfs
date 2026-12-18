@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 
+use super::readers::ReaderPool;
 use crate::error::{Result, VfsError};
 use crate::fs::{FileEntry, FileType};
 use crate::storage::{BlobStore, StorageBackend, StorageMode};
@@ -51,6 +52,8 @@ pub struct SqliteBackend {
     /// Group metadata writes into periodically committed transactions (a mount).
     batching: AtomicBool,
     empty_blob_stored: AtomicBool,
+    /// Read-only connections for concurrent reads of committed content blobs.
+    readers: ReaderPool,
 }
 
 impl SqliteBackend {
@@ -74,6 +77,9 @@ impl SqliteBackend {
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        // A mount cycles through a few dozen statements per file operation; the default cache
+        // of 16 prepared statements would re-prepare most of them every time.
+        conn.set_prepared_statement_cache_capacity(256);
 
         // Determine storage mode: existing vaults use their persisted setting; new vaults use
         // the requested mode (defaulting to single-file for backward compatibility).
@@ -115,6 +121,7 @@ impl SqliteBackend {
             deferred_reclaim: Mutex::new(HashSet::new()),
             batching: AtomicBool::new(false),
             empty_blob_stored: AtomicBool::new(false),
+            readers: ReaderPool::new(path),
         };
 
         // Initialize schema if needed

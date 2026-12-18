@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 
+use super::readers::ReaderPool;
 use crate::error::{Result, VfsError};
 
 /// Process-global registry of open blob stores, so every vault in a store shares one handle.
@@ -28,6 +29,8 @@ pub struct BlobStore {
     conn: Mutex<Connection>,
     #[allow(dead_code)]
     path: PathBuf,
+    /// Connections for concurrent ranged reads of committed blobs.
+    readers: ReaderPool,
 }
 
 impl BlobStore {
@@ -58,6 +61,7 @@ impl BlobStore {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.set_prepared_statement_cache_capacity(64);
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS contents (
                 hash BLOB PRIMARY KEY,
@@ -69,6 +73,7 @@ impl BlobStore {
         Ok(Self {
             conn: Mutex::new(conn),
             path: path.to_path_buf(),
+            readers: ReaderPool::new(path),
         })
     }
 
@@ -126,6 +131,9 @@ impl BlobStore {
 
     /// Size of the blob with this hash, if present.
     pub fn len_of(&self, hash: &[u8; 32]) -> Result<Option<u64>> {
+        if let Some(n) = self.readers.with(|c| blob_len(c, "contents", hash))? {
+            return Ok(Some(n));
+        }
         let conn = self.conn.lock().unwrap();
         blob_len(&conn, "contents", hash)
     }
@@ -140,11 +148,26 @@ impl BlobStore {
         len: u64,
         out: &std::fs::File,
     ) -> Result<Option<u64>> {
+        if let Some(n) = self
+            .readers
+            .with(|c| blob_copy_range(c, "contents", hash, offset, len, out))?
+        {
+            return Ok(Some(n));
+        }
         let conn = self.conn.lock().unwrap();
         blob_copy_range(&conn, "contents", hash, offset, len, out)
     }
 
+    /// Ranged read of a blob: up to `buf.len()` bytes from `offset`. Returns the bytes read, or
+    /// `None` if the blob is not in this store. Committed blobs are read through a pool of
+    /// reader connections, so many threads can read at once.
     pub fn read_at(&self, hash: &[u8; 32], offset: u64, buf: &mut [u8]) -> Result<Option<usize>> {
+        if let Some(n) = self
+            .readers
+            .with(|c| blob_read_at(c, "contents", hash, offset, buf))?
+        {
+            return Ok(Some(n));
+        }
         let conn = self.conn.lock().unwrap();
         blob_read_at(&conn, "contents", hash, offset, buf)
     }
