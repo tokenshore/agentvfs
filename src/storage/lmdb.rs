@@ -115,6 +115,7 @@ impl From<StoredFileEntry> for FileEntry {
             size: stored.size,
             created_at: Utc.timestamp_opt(stored.created_at, 0).unwrap(),
             modified_at: Utc.timestamp_opt(stored.modified_at, 0).unwrap(),
+            ..FileEntry::blank()
         }
     }
 }

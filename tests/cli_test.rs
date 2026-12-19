@@ -798,3 +798,51 @@ fn test_shared_blob_gc_reclaims_orphans() {
         .success()
         .stdout(predicate::str::contains("unique-bbb-content"));
 }
+
+#[test]
+fn test_vault_create_no_use_keeps_current() {
+    let home = tempdir().unwrap();
+    avfs()
+        .env("HOME", home.path())
+        .args(["vault", "create", "--no-use", "first"])
+        .assert()
+        .success();
+    // Without --no-use the first vault would have become current.
+    assert!(!home.path().join(".avfs/current").exists());
+    avfs()
+        .env("HOME", home.path())
+        .args(["vault", "create", "main"])
+        .assert()
+        .success();
+    let out = avfs()
+        .env("HOME", home.path())
+        .args(["--json", "vault", "create", "--no-use", "other"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["current"], false, "{json}");
+    let current = std::fs::read_to_string(home.path().join(".avfs/current")).unwrap();
+    assert_eq!(current.trim(), "main");
+}
+
+#[test]
+fn test_avfs_home_overrides_home() {
+    let home = tempdir().unwrap();
+    let avfs_home = tempdir().unwrap();
+    avfs()
+        .env("HOME", home.path())
+        .env("AVFS_HOME", avfs_home.path())
+        .args(["vault", "create", "v"])
+        .assert()
+        .success();
+    assert!(avfs_home.path().join("vaults/v.avfs").exists());
+    assert!(!home.path().join(".avfs").exists());
+    avfs()
+        .env("HOME", home.path())
+        .env("AVFS_HOME", avfs_home.path())
+        .args(["vault", "list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("v"));
+}

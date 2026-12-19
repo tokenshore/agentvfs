@@ -3,15 +3,22 @@
 //! Uses WAL mode for concurrent reads with single writer.
 //! Busy timeout handles write conflicts automatically.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 
+use super::readers::ReaderPool;
 use crate::error::{Result, VfsError};
 use crate::fs::{FileEntry, FileType};
 use crate::storage::{BlobStore, StorageBackend, StorageMode};
+
+#[path = "sqlite_posix.rs"]
+mod posix;
+pub use posix::{AttrChange, ImportMeta, NodeKind, ReadSeek};
 
 /// SQLite storage backend.
 ///
@@ -34,6 +41,19 @@ pub struct SqliteBackend {
     mode: StorageMode,
     /// Shared blob store, present iff `mode == SharedBlob`.
     blobs: Option<Arc<BlobStore>>,
+    /// Write new content to this vault's own blob table even in shared-blob mode. Set by the
+    /// FUSE mount: an agent's writes stay private to its fork, never contend on the shared
+    /// store, and disappear with the fork.
+    private_writes: AtomicBool,
+    /// Content hashes in use by open files (refcounted). A private blob whose last reference
+    /// goes away while it is pinned is reclaimed when it is unpinned.
+    pins: Mutex<HashMap<[u8; 32], u32>>,
+    deferred_reclaim: Mutex<HashSet<[u8; 32]>>,
+    /// Group metadata writes into periodically committed transactions (a mount).
+    batching: AtomicBool,
+    empty_blob_stored: AtomicBool,
+    /// Read-only connections for concurrent reads of committed content blobs.
+    readers: ReaderPool,
 }
 
 impl SqliteBackend {
@@ -57,6 +77,9 @@ impl SqliteBackend {
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        // A mount cycles through a few dozen statements per file operation; the default cache
+        // of 16 prepared statements would re-prepare most of them every time.
+        conn.set_prepared_statement_cache_capacity(256);
 
         // Determine storage mode: existing vaults use their persisted setting; new vaults use
         // the requested mode (defaulting to single-file for backward compatibility).
@@ -65,6 +88,10 @@ impl SqliteBackend {
             [],
             |row| row.get(0),
         )?;
+        if !has_schema {
+            // Lets a mount hand freed pages back to the filesystem (`compact_light`).
+            conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        }
         let mode = if has_schema {
             let persisted: Option<String> = conn
                 .query_row(
@@ -89,10 +116,17 @@ impl SqliteBackend {
             path: path.to_path_buf(),
             mode,
             blobs,
+            private_writes: AtomicBool::new(false),
+            pins: Mutex::new(HashMap::new()),
+            deferred_reclaim: Mutex::new(HashSet::new()),
+            batching: AtomicBool::new(false),
+            empty_blob_stored: AtomicBool::new(false),
+            readers: ReaderPool::new(path),
         };
 
         // Initialize schema if needed
         backend.initialize_schema()?;
+        backend.ensure_aux_schema()?;
 
         Ok(backend)
     }
@@ -135,9 +169,6 @@ impl SqliteBackend {
     /// In shared-blob mode, lazily (re)build the deferred FTS index if it is marked stale.
     /// No-op in single-file mode (which indexes incrementally on write).
     fn ensure_fts_index(&self) -> Result<()> {
-        if !self.is_shared() {
-            return Ok(());
-        }
         let dirty = {
             let conn = self.conn.lock().unwrap();
             conn.query_row(
@@ -181,8 +212,9 @@ impl SqliteBackend {
         conn.execute_batch(
             r#"
             -- File metadata
+            -- AUTOINCREMENT: ids are inode numbers in a FUSE mount and must never be reused.
             CREATE TABLE files (
-                id INTEGER PRIMARY KEY,
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
                 parent_id INTEGER REFERENCES files(id) ON DELETE CASCADE,
                 name TEXT NOT NULL,
                 file_type INTEGER NOT NULL,
@@ -190,11 +222,20 @@ impl SqliteBackend {
                 size INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
                 modified_at INTEGER NOT NULL,
+                mode INTEGER,
+                uid INTEGER,
+                gid INTEGER,
+                mtime_ns INTEGER,
+                ctime_ns INTEGER,
+                atime_ns INTEGER,
+                ino INTEGER,
+                link_target TEXT,
                 UNIQUE(parent_id, name)
             );
 
             CREATE INDEX idx_files_parent ON files(parent_id);
             CREATE INDEX idx_files_hash ON files(content_hash);
+            CREATE INDEX idx_files_ino ON files(ino) WHERE ino IS NOT NULL;
 
             -- Path lookup cache
             CREATE TABLE paths (
@@ -281,7 +322,16 @@ impl SqliteBackend {
                 content_hash BLOB,
                 size INTEGER NOT NULL,
                 created_at INTEGER NOT NULL,
-                modified_at INTEGER NOT NULL
+                modified_at INTEGER NOT NULL,
+                file_id INTEGER,
+                mode INTEGER,
+                uid INTEGER,
+                gid INTEGER,
+                mtime_ns INTEGER,
+                ctime_ns INTEGER,
+                atime_ns INTEGER,
+                ino INTEGER,
+                link_target TEXT
             );
 
             CREATE INDEX idx_snapshot_files_snapshot ON snapshot_files(snapshot_id);
@@ -355,7 +405,7 @@ impl SqliteBackend {
             INSERT INTO paths (path, file_id) VALUES ('/', 1);
 
             INSERT INTO settings (key, value) VALUES
-                ('schema_version', '5'),
+                ('schema_version', '6'),
                 ('created_at', strftime('%s', 'now'));
             "#,
         )?;
@@ -396,7 +446,7 @@ impl SqliteBackend {
 
         let version_num: u32 = version.parse().unwrap_or(1);
 
-        if version_num >= 5 {
+        if version_num >= SCHEMA_VERSION {
             return Ok(());
         }
 
@@ -501,7 +551,66 @@ impl SqliteBackend {
             )?;
         }
 
+        // v5 -> v6: POSIX metadata (modes, owners, nanosecond times, hard links, symlinks) and
+        // never-reused ids, which a FUSE mount uses as inode numbers.
+        if version_num < 6 {
+            Self::migrate_v6(&conn)?;
+        }
+
         Ok(())
+    }
+
+    /// Rebuild `files` with `AUTOINCREMENT` and the POSIX columns (the documented SQLite
+    /// table-rebuild procedure), and add the matching columns to `snapshot_files`.
+    fn migrate_v6(conn: &Connection) -> Result<()> {
+        conn.execute_batch("PRAGMA foreign_keys = OFF")?;
+        let result = conn.execute_batch(
+            r#"
+            BEGIN IMMEDIATE;
+            CREATE TABLE files_v6 (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                parent_id INTEGER REFERENCES files(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                file_type INTEGER NOT NULL,
+                content_hash BLOB,
+                size INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                modified_at INTEGER NOT NULL,
+                mode INTEGER,
+                uid INTEGER,
+                gid INTEGER,
+                mtime_ns INTEGER,
+                ctime_ns INTEGER,
+                atime_ns INTEGER,
+                ino INTEGER,
+                link_target TEXT,
+                UNIQUE(parent_id, name)
+            );
+            INSERT INTO files_v6 (id, parent_id, name, file_type, content_hash, size, created_at, modified_at)
+                SELECT id, parent_id, name, file_type, content_hash, size, created_at, modified_at FROM files;
+            DROP TABLE files;
+            ALTER TABLE files_v6 RENAME TO files;
+            CREATE INDEX idx_files_parent ON files(parent_id);
+            CREATE INDEX idx_files_hash ON files(content_hash);
+            CREATE INDEX idx_files_ino ON files(ino) WHERE ino IS NOT NULL;
+            ALTER TABLE snapshot_files ADD COLUMN file_id INTEGER;
+            ALTER TABLE snapshot_files ADD COLUMN mode INTEGER;
+            ALTER TABLE snapshot_files ADD COLUMN uid INTEGER;
+            ALTER TABLE snapshot_files ADD COLUMN gid INTEGER;
+            ALTER TABLE snapshot_files ADD COLUMN mtime_ns INTEGER;
+            ALTER TABLE snapshot_files ADD COLUMN ctime_ns INTEGER;
+            ALTER TABLE snapshot_files ADD COLUMN atime_ns INTEGER;
+            ALTER TABLE snapshot_files ADD COLUMN ino INTEGER;
+            ALTER TABLE snapshot_files ADD COLUMN link_target TEXT;
+            UPDATE settings SET value = '6' WHERE key = 'schema_version';
+            COMMIT;
+            "#,
+        );
+        if result.is_err() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        conn.execute_batch("PRAGMA foreign_keys = ON")?;
+        result.map_err(Into::into)
     }
 
     // ==================== File Operations ====================
@@ -528,25 +637,9 @@ impl SqliteBackend {
 
     fn get_entry_by_id_locked(&self, conn: &Connection, id: i64) -> Result<FileEntry> {
         conn.query_row(
-            "SELECT id, parent_id, name, file_type, content_hash, size, created_at, modified_at
-             FROM files WHERE id = ?",
+            &format!("SELECT {ENTRY_COLS} FROM files WHERE id = ?"),
             [id],
-            |row| {
-                Ok(FileEntry {
-                    id: row.get(0)?,
-                    parent_id: row.get(1)?,
-                    name: row.get(2)?,
-                    file_type: FileType::from_i64(row.get(3)?).unwrap_or(FileType::File),
-                    content_hash: row
-                        .get::<_, Option<Vec<u8>>>(4)?
-                        .and_then(|v| v.try_into().ok()),
-                    size: row.get::<_, i64>(5)? as u64,
-                    created_at: chrono::DateTime::from_timestamp(row.get(6)?, 0)
-                        .unwrap_or_else(Utc::now),
-                    modified_at: chrono::DateTime::from_timestamp(row.get(7)?, 0)
-                        .unwrap_or_else(Utc::now),
-                })
-            },
+            row_to_entry,
         )
         .map_err(|e| match e {
             rusqlite::Error::QueryReturnedNoRows => {
@@ -560,28 +653,12 @@ impl SqliteBackend {
     pub fn list_children(&self, parent_id: i64) -> Result<Vec<FileEntry>> {
         let conn = self.conn.lock().unwrap();
 
-        let mut stmt = conn.prepare(
-            "SELECT id, parent_id, name, file_type, content_hash, size, created_at, modified_at
-             FROM files WHERE parent_id = ? ORDER BY file_type DESC, name",
-        )?;
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {ENTRY_COLS} FROM files WHERE parent_id = ? ORDER BY file_type DESC, name"
+        ))?;
 
         let entries = stmt
-            .query_map([parent_id], |row| {
-                Ok(FileEntry {
-                    id: row.get(0)?,
-                    parent_id: row.get(1)?,
-                    name: row.get(2)?,
-                    file_type: FileType::from_i64(row.get(3)?).unwrap_or(FileType::File),
-                    content_hash: row
-                        .get::<_, Option<Vec<u8>>>(4)?
-                        .and_then(|v| v.try_into().ok()),
-                    size: row.get::<_, i64>(5)? as u64,
-                    created_at: chrono::DateTime::from_timestamp(row.get(6)?, 0)
-                        .unwrap_or_else(Utc::now),
-                    modified_at: chrono::DateTime::from_timestamp(row.get(7)?, 0)
-                        .unwrap_or_else(Utc::now),
-                })
-            })?
+            .query_map([parent_id], row_to_entry)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         Ok(entries)
@@ -671,10 +748,12 @@ impl SqliteBackend {
     pub fn update_file(&self, file_id: i64, content_hash: &[u8; 32], size: u64) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         let now = Utc::now().timestamp();
+        let now_ns = now_ns();
 
         conn.execute(
-            "UPDATE files SET content_hash = ?, size = ?, modified_at = ? WHERE id = ?",
-            params![content_hash.as_slice(), size as i64, now, file_id],
+            "UPDATE files SET content_hash = ?1, size = ?2, modified_at = ?3, mtime_ns = ?4,
+             ctime_ns = ?4 WHERE id = ?5 OR ino = ?5",
+            params![content_hash.as_slice(), size as i64, now, now_ns, file_id],
         )?;
 
         Ok(())
@@ -736,8 +815,8 @@ impl SqliteBackend {
 
         // Delete paths (including children)
         conn.execute(
-            "DELETE FROM paths WHERE path = ? OR path LIKE ?",
-            params![path, format!("{}/%", path)],
+            "DELETE FROM paths WHERE path = ?1 OR (path > ?2 AND path < ?3)",
+            params![path, format!("{}/", path), format!("{}0", path)],
         )?;
 
         // Delete file entry (CASCADE handles children)
@@ -774,16 +853,17 @@ impl SqliteBackend {
         let conn = self.conn.lock().unwrap();
         let now = Utc::now().timestamp();
 
-        // Update file entry
+        // rename(2) changes ctime, not mtime.
+        let _ = now;
         conn.execute(
-            "UPDATE files SET parent_id = ?, name = ?, modified_at = ? WHERE id = ?",
-            params![new_parent_id, new_name, now, id],
+            "UPDATE files SET parent_id = ?, name = ?, ctime_ns = ? WHERE id = ?",
+            params![new_parent_id, new_name, now_ns(), id],
         )?;
 
         // Delete old paths
         conn.execute(
-            "DELETE FROM paths WHERE path = ? OR path LIKE ?",
-            params![old_path, format!("{}/%", old_path)],
+            "DELETE FROM paths WHERE path = ?1 OR (path > ?2 AND path < ?3)",
+            params![old_path, format!("{}/", old_path), format!("{}0", old_path)],
         )?;
 
         // Insert new path
@@ -1160,10 +1240,12 @@ impl SqliteBackend {
                     )?;
                 }
 
-                // Update existing file
+                // Update existing file (every name of a hard-linked file)
+                let now_ns = now_ns();
                 conn.execute(
-                    "UPDATE files SET content_hash = ?, size = ?, modified_at = ? WHERE id = ?",
-                    params![hash.as_slice(), size as i64, now, id],
+                    "UPDATE files SET content_hash = ?1, size = ?2, modified_at = ?3,
+                     mtime_ns = ?4, ctime_ns = ?4 WHERE id = ?5 OR ino = ?5",
+                    params![hash.as_slice(), size as i64, now, now_ns, id],
                 )?;
 
                 id
@@ -1285,8 +1367,8 @@ impl SqliteBackend {
 
         let result = (|| -> Result<()> {
             conn.execute(
-                "DELETE FROM paths WHERE path = ? OR path LIKE ?",
-                params![path, format!("{}/%", path)],
+                "DELETE FROM paths WHERE path = ?1 OR (path > ?2 AND path < ?3)",
+                params![path, format!("{}/", path), format!("{}0", path)],
             )?;
 
             conn.execute("DELETE FROM files WHERE id = ?", [id])?;
@@ -1322,16 +1404,17 @@ impl SqliteBackend {
         conn.execute("BEGIN IMMEDIATE", [])?;
 
         let result = (|| -> Result<()> {
-            // Update file entry
+            // rename(2) changes ctime, not mtime.
+            let _ = now;
             conn.execute(
-                "UPDATE files SET parent_id = ?, name = ?, modified_at = ? WHERE id = ?",
-                params![new_parent_id, new_name, now, id],
+                "UPDATE files SET parent_id = ?, name = ?, ctime_ns = ? WHERE id = ?",
+                params![new_parent_id, new_name, now_ns(), id],
             )?;
 
             // Delete old paths
             conn.execute(
-                "DELETE FROM paths WHERE path = ? OR path LIKE ?",
-                params![old_path, format!("{}/%", old_path)],
+                "DELETE FROM paths WHERE path = ?1 OR (path > ?2 AND path < ?3)",
+                params![old_path, format!("{}/", old_path), format!("{}0", old_path)],
             )?;
 
             // Insert new path for the moved entry itself
@@ -2379,8 +2462,10 @@ impl SqliteBackend {
 
         // Copy all files and directories (except root)
         conn.execute(
-            "INSERT INTO snapshot_files (snapshot_id, path, file_type, content_hash, size, created_at, modified_at)
-             SELECT ?, p.path, f.file_type, f.content_hash, f.size, f.created_at, f.modified_at
+            "INSERT INTO snapshot_files (snapshot_id, path, file_type, content_hash, size, created_at,
+                 modified_at, file_id, mode, uid, gid, mtime_ns, ctime_ns, atime_ns, ino, link_target)
+             SELECT ?, p.path, f.file_type, f.content_hash, f.size, f.created_at, f.modified_at,
+                 f.id, f.mode, f.uid, f.gid, f.mtime_ns, f.ctime_ns, f.atime_ns, f.ino, f.link_target
              FROM files f
              JOIN paths p ON p.file_id = f.id
              WHERE f.id != 1",
@@ -2486,12 +2571,45 @@ impl SqliteBackend {
     }
 
     /// Restore vault to a snapshot state.
+    ///
+    /// Runs in one transaction. Entries keep the ids (inode numbers) they had when the snapshot
+    /// was taken, so a live FUSE mount sees a rollback as files changing in place rather than
+    /// every inode being replaced.
     pub fn restore_snapshot(&self, name: &str) -> Result<RestoreStats> {
         // Get snapshot info first
         let snapshot = self.get_snapshot(name)?;
 
         let conn = self.conn.lock().unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = Self::restore_snapshot_locked(&conn, snapshot.id);
+        let files_to_index = match result {
+            Ok(v) => {
+                conn.execute_batch("COMMIT")?;
+                v
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(e);
+            }
+        };
+        drop(conn);
 
+        let (files_restored, dirs_restored) = (files_to_index.0.len() as u64, files_to_index.1);
+        for (file_id, path) in files_to_index.0 {
+            self.sync_file_index(file_id, &path)?;
+        }
+
+        Ok(RestoreStats {
+            files_restored,
+            dirs_restored,
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn restore_snapshot_locked(
+        conn: &Connection,
+        snapshot_id: i64,
+    ) -> Result<(Vec<(i64, String)>, u64)> {
         // Delete all existing files and paths (except root)
         conn.execute("DELETE FROM paths WHERE path != '/'", [])?;
         conn.execute("DELETE FROM files WHERE id != 1", [])?;
@@ -2500,78 +2618,99 @@ impl SqliteBackend {
         // Also clear FTS index
         conn.execute("DELETE FROM fts_content", [])?;
 
-        // Get snapshot files
+        struct Row {
+            path: String,
+            file_type: i64,
+            content_hash: Option<Vec<u8>>,
+            size: i64,
+            created_at: i64,
+            modified_at: i64,
+            file_id: Option<i64>,
+            mode: Option<i64>,
+            uid: Option<i64>,
+            gid: Option<i64>,
+            mtime_ns: Option<i64>,
+            ctime_ns: Option<i64>,
+            atime_ns: Option<i64>,
+            ino: Option<i64>,
+            link_target: Option<String>,
+        }
+
         let mut stmt = conn.prepare(
-            "SELECT path, file_type, content_hash, size, created_at, modified_at
+            "SELECT path, file_type, content_hash, size, created_at, modified_at, file_id, mode,
+                    uid, gid, mtime_ns, ctime_ns, atime_ns, ino, link_target
              FROM snapshot_files WHERE snapshot_id = ?",
         )?;
-
-        type SnapshotFileRow = (String, i64, Option<Vec<u8>>, i64, i64, i64);
-        let files: Vec<SnapshotFileRow> = stmt
-            .query_map([snapshot.id], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                ))
+        let mut rows: Vec<Row> = stmt
+            .query_map([snapshot_id], |row| {
+                Ok(Row {
+                    path: row.get(0)?,
+                    file_type: row.get(1)?,
+                    content_hash: row.get(2)?,
+                    size: row.get(3)?,
+                    created_at: row.get(4)?,
+                    modified_at: row.get(5)?,
+                    file_id: row.get(6)?,
+                    mode: row.get(7)?,
+                    uid: row.get(8)?,
+                    gid: row.get(9)?,
+                    mtime_ns: row.get(10)?,
+                    ctime_ns: row.get(11)?,
+                    atime_ns: row.get(12)?,
+                    ino: row.get(13)?,
+                    link_target: row.get(14)?,
+                })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-
         drop(stmt);
 
-        let mut files_restored = 0u64;
-        let mut dirs_restored = 0u64;
+        // Parents before children.
+        rows.sort_by_key(|r| r.path.matches('/').count());
+
         let mut files_to_index = Vec::new();
-
-        // Sort by path depth (directories first, then files)
-        let mut sorted_files = files.clone();
-        sorted_files.sort_by(|a, b| {
-            let depth_a = a.0.matches('/').count();
-            let depth_b = b.0.matches('/').count();
-            depth_a.cmp(&depth_b)
-        });
-
-        for (path, file_type, content_hash, size, created_at, modified_at) in sorted_files {
-            // Parse path to get parent and name
-            let path_parts: Vec<&str> = path.trim_matches('/').split('/').collect();
-            let name = path_parts.last().unwrap_or(&"").to_string();
-
-            // Get parent path
-            let parent_path = if path_parts.len() <= 1 {
-                "/".to_string()
-            } else {
-                format!("/{}", path_parts[..path_parts.len() - 1].join("/"))
+        let mut dirs_restored = 0u64;
+        for r in rows {
+            let (parent_path, name) = match r.path.rsplit_once('/') {
+                Some(("", name)) => ("/".to_string(), name.to_string()),
+                Some((parent, name)) => (parent.to_string(), name.to_string()),
+                None => continue,
             };
-
-            // Get parent ID
             let parent_id: i64 = conn.query_row(
                 "SELECT file_id FROM paths WHERE path = ?",
                 [&parent_path],
                 |row| row.get(0),
             )?;
-
-            // Insert file entry
             conn.execute(
-                "INSERT INTO files (parent_id, name, file_type, content_hash, size, created_at, modified_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
-                params![parent_id, name, file_type, content_hash, size, created_at, modified_at],
+                "INSERT INTO files (id, parent_id, name, file_type, content_hash, size, created_at,
+                     modified_at, mode, uid, gid, mtime_ns, ctime_ns, atime_ns, ino, link_target)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    r.file_id,
+                    parent_id,
+                    name,
+                    r.file_type,
+                    r.content_hash,
+                    r.size,
+                    r.created_at,
+                    r.modified_at,
+                    r.mode,
+                    r.uid,
+                    r.gid,
+                    r.mtime_ns,
+                    r.ctime_ns,
+                    r.atime_ns,
+                    r.ino,
+                    r.link_target
+                ],
             )?;
-
             let file_id = conn.last_insert_rowid();
-
-            // Insert path entry
             conn.execute(
                 "INSERT INTO paths (path, file_id) VALUES (?, ?)",
-                params![path, file_id],
+                params![r.path, file_id],
             )?;
-
-            if file_type == 0 {
-                files_restored += 1;
-                files_to_index.push((file_id, path));
-            } else {
+            if r.file_type == FileType::File.to_i64() {
+                files_to_index.push((file_id, r.path));
+            } else if r.file_type == FileType::Directory.to_i64() {
                 dirs_restored += 1;
             }
         }
@@ -2584,7 +2723,7 @@ impl SqliteBackend {
         )?;
 
         let tags: Vec<(String, i64)> = tag_stmt
-            .query_map([snapshot.id], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .query_map([snapshot_id], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         drop(tag_stmt);
 
@@ -2603,7 +2742,7 @@ impl SqliteBackend {
         )?;
 
         let versions: Vec<(String, i64, Vec<u8>, i64, i64)> = version_stmt
-            .query_map([snapshot.id], |row| {
+            .query_map([snapshot_id], |row| {
                 Ok((
                     row.get(0)?,
                     row.get(1)?,
@@ -2635,7 +2774,7 @@ impl SqliteBackend {
         )?;
 
         let metadata_rows: Vec<(String, String, String, i64)> = metadata_stmt
-            .query_map([snapshot.id], |row| {
+            .query_map([snapshot_id], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -2661,7 +2800,7 @@ impl SqliteBackend {
         )?;
 
         let file_tag_rows: Vec<(String, String, i64)> = file_tag_stmt
-            .query_map([snapshot.id], |row| {
+            .query_map([snapshot_id], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -2682,16 +2821,7 @@ impl SqliteBackend {
             )?;
         }
 
-        drop(conn);
-
-        for (file_id, path) in files_to_index {
-            self.sync_file_index(file_id, &path)?;
-        }
-
-        Ok(RestoreStats {
-            files_restored,
-            dirs_restored,
-        })
+        Ok((files_to_index, dirs_restored))
     }
 
     /// Delete a snapshot.
@@ -2803,6 +2933,60 @@ pub struct SnapshotInfo {
 pub struct RestoreStats {
     pub files_restored: u64,
     pub dirs_restored: u64,
+}
+
+/// Current schema version (v6: POSIX metadata and never-reused ids).
+pub(crate) const SCHEMA_VERSION: u32 = 6;
+
+/// Columns selected for a [`FileEntry`], in the order [`row_to_entry`] expects.
+pub(crate) const ENTRY_COLS: &str = "id, parent_id, name, file_type, content_hash, size, \
+     created_at, modified_at, mode, uid, gid, mtime_ns, ctime_ns, atime_ns, ino, link_target";
+
+/// Current time in nanoseconds since the epoch.
+pub(crate) fn now_ns() -> i64 {
+    let now = Utc::now();
+    now.timestamp_nanos_opt()
+        .unwrap_or_else(|| now.timestamp().saturating_mul(1_000_000_000))
+}
+
+/// Nanoseconds since the epoch to a UTC timestamp.
+pub(crate) fn ns_to_datetime(ns: i64) -> chrono::DateTime<Utc> {
+    chrono::DateTime::from_timestamp(
+        ns.div_euclid(1_000_000_000),
+        ns.rem_euclid(1_000_000_000) as u32,
+    )
+    .unwrap_or_default()
+}
+
+/// Map a row selected with [`ENTRY_COLS`] to a [`FileEntry`].
+pub(crate) fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileEntry> {
+    let modified_secs: i64 = row.get(7)?;
+    let mtime_ns: Option<i64> = row.get(11)?;
+    let ctime_ns: Option<i64> = row.get(12)?;
+    let atime_ns: Option<i64> = row.get(13)?;
+    let modified_at = match mtime_ns {
+        Some(ns) => ns_to_datetime(ns),
+        None => chrono::DateTime::from_timestamp(modified_secs, 0).unwrap_or_else(Utc::now),
+    };
+    Ok(FileEntry {
+        id: row.get(0)?,
+        parent_id: row.get(1)?,
+        name: row.get(2)?,
+        file_type: FileType::from_i64(row.get(3)?).unwrap_or(FileType::File),
+        content_hash: row
+            .get::<_, Option<Vec<u8>>>(4)?
+            .and_then(|v| v.try_into().ok()),
+        size: row.get::<_, i64>(5)? as u64,
+        created_at: chrono::DateTime::from_timestamp(row.get(6)?, 0).unwrap_or_else(Utc::now),
+        modified_at,
+        mode: row.get::<_, Option<i64>>(8)?.unwrap_or(0) as u32,
+        uid: row.get::<_, Option<i64>>(9)?.map(|v| v as u32),
+        gid: row.get::<_, Option<i64>>(10)?.map(|v| v as u32),
+        changed_at: ctime_ns.map(ns_to_datetime),
+        accessed_at: atime_ns.map(ns_to_datetime),
+        ino: row.get::<_, Option<i64>>(14)?.unwrap_or(0),
+        link_target: row.get(15)?,
+    })
 }
 
 impl StorageBackend for SqliteBackend {

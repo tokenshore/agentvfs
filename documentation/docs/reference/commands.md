@@ -93,7 +93,7 @@ avfs exec <vfs-path> -- <command> ...
 ### Mount
 
 ```bash
-avfs mount <vault> <mountpoint> [--foreground] [--readonly]
+avfs mount <vault> <mountpoint> [--foreground] [--read-only] [--allow-shared]
 avfs unmount <mountpoint>
 ```
 

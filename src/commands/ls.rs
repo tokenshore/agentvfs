@@ -50,6 +50,8 @@ pub fn run(args: LsArgs, output: &Output, vault: Option<String>) -> Result<()> {
                 file_type: match e.file_type {
                     FileType::Directory => "directory".to_string(),
                     FileType::File => "file".to_string(),
+                    FileType::Symlink => "symlink".to_string(),
+                    FileType::Special => "special".to_string(),
                 },
                 size: e.size,
                 modified: e.modified_at.to_rfc3339(),

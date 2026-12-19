@@ -78,6 +78,23 @@ impl VaultManager {
         backend: BackendType,
         mode: StorageMode,
     ) -> Result<()> {
+        self.create_with_options(name, backend, mode, true)
+    }
+
+    /// Name of the current vault, if one is selected.
+    pub fn current_name(&self) -> Result<Option<String>> {
+        self.config.current_vault()
+    }
+
+    /// Create a vault. With `use_if_first`, it becomes the current vault when none is
+    /// selected yet; otherwise the current vault is left alone.
+    pub fn create_with_options(
+        &self,
+        name: &str,
+        backend: BackendType,
+        mode: StorageMode,
+        use_if_first: bool,
+    ) -> Result<()> {
         validate_workspace_name(name)?;
 
         if self.config.vault_exists(name) {
@@ -102,7 +119,7 @@ impl VaultManager {
         }
 
         // If no current vault, set this as current
-        if self.config.current_vault()?.is_none() {
+        if use_if_first && self.config.current_vault()?.is_none() {
             self.config.set_current_vault(name)?;
         }
 
@@ -216,7 +233,49 @@ impl VaultManager {
 
     /// Delete a vault.
     pub fn delete(&self, name: &str) -> Result<()> {
-        self.config.delete_vault_file(name)
+        self.delete_and_gc(name, false).map(|_| ())
+    }
+
+    /// Delete a vault and its scratch directory. Refuses while the vault is mounted. With
+    /// `gc` and a shared-blob vault, then reclaims shared blobs that no remaining vault
+    /// references (older than a one-minute grace period, so a concurrent import is safe).
+    /// Returns (blobs, bytes) reclaimed.
+    pub fn delete_and_gc(&self, name: &str, gc: bool) -> Result<Option<(u64, u64)>> {
+        if let Some(m) = self.mounts(name).into_iter().next() {
+            let pid = m.pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
+            return Err(VfsError::InvalidInput(format!(
+                "vault '{name}' is mounted at {}{pid}; unmount it first (avfs unmount {}, \
+                 with --lazy if the mount is stale)",
+                m.mountpoint.display(),
+                m.mountpoint.display()
+            )));
+        }
+        let shared = self
+            .open(name)
+            .map(|b| b.storage_mode() == crate::storage::StorageMode::SharedBlob)
+            .unwrap_or(false);
+        self.config.delete_vault_file(name)?;
+        let scratch = self.config.base_dir().join("scratch").join(name);
+        if scratch.is_dir() {
+            let _ = std::fs::remove_dir_all(&scratch);
+        }
+        if gc && shared {
+            let stats =
+                WorkspaceService::with_config(self.config.clone()).gc_shared_store(60, false)?;
+            return Ok(Some(stats));
+        }
+        Ok(None)
+    }
+
+    /// Mounts of this vault: avfs entries in the kernel's mount table (live or stale) and
+    /// pidfiles of running mount daemons.
+    pub fn mounts(&self, name: &str) -> Vec<super::mounts::VaultMount> {
+        super::mounts::vault_mounts(self.config.base_dir(), name)
+    }
+
+    /// Mount point of a mount of this vault, if it has one (see [`VaultManager::mounts`]).
+    pub fn mounted_at(&self, name: &str) -> Option<std::path::PathBuf> {
+        self.mounts(name).into_iter().next().map(|m| m.mountpoint)
     }
 
     /// Fork an existing vault into a new vault.

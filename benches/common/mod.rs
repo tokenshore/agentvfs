@@ -123,21 +123,21 @@ impl VaultPool {
 // FUSE Test Vault (requires fuse feature)
 // ============================================================================
 
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 use agentvfs::mount::VfsFilesystem;
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 use fuser::MountOption;
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 use std::path::Path;
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 use std::process::Command;
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 use std::thread;
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 use std::time::Duration;
 
 /// FUSE-mounted test vault with automatic mount/unmount.
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 pub struct FuseTestVault {
     /// Path to the mountpoint directory.
     pub mountpoint: PathBuf,
@@ -147,7 +147,7 @@ pub struct FuseTestVault {
     _mount_thread: Option<thread::JoinHandle<()>>,
 }
 
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 impl FuseTestVault {
     /// Create a new FUSE-mounted test vault.
     pub fn new(backend_type: BackendType) -> Self {
@@ -173,16 +173,21 @@ impl FuseTestVault {
         let db_path_clone = db_path.clone();
         let mountpoint_clone = mountpoint.clone();
 
-        // Spawn mount thread (mount2 blocks until unmount)
+        // Spawn mount thread (mount blocks until unmount)
         let mount_thread = thread::spawn(move || {
             let backend = Arc::new(
                 VaultBackend::open(&db_path_clone, backend_type).expect("failed to open vault"),
             );
-            let fs = FileSystem::new(backend);
-            let vfs_fs = VfsFilesystem::new(fs, false);
-            let options = vec![MountOption::FSName("bench".to_string())];
+            let vfs_fs = VfsFilesystem::new(
+                backend,
+                agentvfs::mount::MountConfig::default(),
+                Arc::new(agentvfs::mount::KernelCacheTracker::default()),
+            )
+            .expect("sqlite backend");
+            let mut options = fuser::Config::default();
+            options.mount_options = vec![MountOption::FSName("bench".to_string())];
             // This blocks until unmount
-            let _ = fuser::mount2(vfs_fs, &mountpoint_clone, &options);
+            let _ = fuser::mount(vfs_fs, &mountpoint_clone, &options);
         });
 
         // Wait for mount to be ready
@@ -208,7 +213,7 @@ impl FuseTestVault {
     }
 }
 
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 impl Drop for FuseTestVault {
     fn drop(&mut self) {
         // Unmount the filesystem

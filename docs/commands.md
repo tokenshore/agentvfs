@@ -303,10 +303,14 @@ avfs vault create <NAME> [OPTIONS]
 
 **Options:**
 - `--path <PATH>` - Custom database path
+- `--no-use` - Do not make the new vault the current vault, even when it is the first one.
+  Scripts that create vaults for other processes (for example one per agent) should pass
+  this so they never change the user's current vault
 
 **Examples:**
 ```bash
 avfs vault create myproject
+avfs vault create task-001 --no-use
 avfs vault create backup --path /mnt/external/backup.avfs
 avfs vault create fast --backend sled
 ```
@@ -332,8 +336,12 @@ avfs vault use <NAME>
 avfs vault delete <NAME> [OPTIONS]
 ```
 
+Refuses to delete a vault that is mounted. Also removes the vault's scratch directory and, for
+`--shared-blob` vaults, reclaims blobs in the shared store that no other vault references.
+
 **Options:**
-- `--force` - Delete without confirmation
+- `-y, --yes` - Delete without confirmation
+- `--no-gc` - Leave the shared blob store alone (run `avfs gc` later)
 
 ### vault info - Show vault information
 
@@ -402,14 +410,30 @@ avfs vault stats --versions            # Files by version count
 avfs import [OPTIONS] <REAL_PATH> <VIRTUAL_PATH>
 ```
 
+Import keeps permission bits (exec bits included), nanosecond modification times, symlinks
+(stored as symlinks, never followed) and hard links (files sharing an inode on disk share one
+inode in the vault). Re-importing into the same place is incremental: files whose size,
+mtime and mode match are skipped without being read.
+
 **Options:**
 - `-r, --recursive` - Import directories recursively
-- `-v, --verbose` - Show files as imported
+- `--max-depth <N>` - Limit recursion depth
+- `--exclude <PATTERN>` - Skip paths matching a gitignore-style pattern (relative to the
+  source); repeatable, e.g. `--exclude target --exclude '*.log'`
+- `--gitignore` - Skip what the tree's `.gitignore` files and `.git/info/exclude` ignore
+- `--include <PATTERN>` - Import paths matching this pattern even when `--gitignore` would skip
+  them, e.g. `--include node_modules` to carry installed dependencies into a warm base vault
+- `--delete` - Remove vault entries under the destination that are not in the source (mirror)
+- `--checksum` - Re-hash files even when size and mtime are unchanged
 
 **Examples:**
 ```bash
 avfs import ~/documents/report.pdf /docs/
 avfs import -r ~/project/src /src
+# a warm base vault for agents: the checkout plus node_modules, without build output
+avfs --vault base import -r --gitignore --include node_modules ~/project /
+# refresh it later (only changed files are read)
+avfs --vault base import -r --gitignore --include node_modules --delete ~/project /
 ```
 
 ### export - Export to real filesystem
@@ -608,33 +632,145 @@ avfs cat /data.txt | sort | uniq | avfs write /sorted.txt
 avfs cat /log.txt | grep ERROR | avfs write /errors.txt
 ```
 
-## Mount Commands (requires `fuse` feature)
+## Mount Commands
+
+Mounting is part of the default build on Linux and macOS (the `fuse` cargo feature is on by
+default). On Linux no libfuse is needed at build time; the system needs the `fuse3` package
+(for `fusermount3`) and `/dev/fuse`. On macOS install macFUSE. To build without mount support,
+for example on Windows, use `cargo install --path . --no-default-features`.
 
 ### mount - Mount vault as real directory
 
 ```bash
-avfs mount [OPTIONS] <MOUNTPOINT>
+avfs mount [OPTIONS] <VAULT> <MOUNTPOINT>
 ```
 
-Mounts the active vault as a FUSE filesystem at the given path.
+Mounts a vault as a FUSE filesystem. By default `avfs mount` starts a background daemon and
+returns once the mount is ready; it records the daemon in `~/.avfs/run/` and logs to
+`~/.avfs/logs/mount-<vault>.log`. The daemon exits by itself when the mount goes away, whether
+through `avfs unmount`, `fusermount3 -u` or `umount`.
+
+The mount behaves like a local POSIX filesystem for development tools: symlinks, hard links,
+permission bits, nanosecond timestamps (`utimensat`), `rename(2)` over existing files and
+`RENAME_NOREPLACE`, `ftruncate` with shared `mmap` writes, FIFOs and Unix sockets, and files
+that stay usable after `unlink`. `git`, `npm ci`, `npm run`, `cargo build` with `target/` inside
+the mount, and editors' atomic saves all work.
+
+**Limitations.** Not supported: extended attributes (`getxattr`, `setxattr` and `listxattr`
+fail with `ENOTSUP`), `renameat2` with `RENAME_EXCHANGE` or `RENAME_WHITEOUT` (`EINVAL`), device
+nodes, ACLs, and file locks beyond the kernel's local ones.
+
+**One writer per vault.** `avfs mount` refuses to mount over a live avfs mount ("already
+mounted (vault X, pid N); use avfs unmount first") and refuses a second mount of a vault that
+is already mounted somewhere else. A second mount is allowed with `--read-only`, or with
+`--allow-shared`. `--allow-shared` is unsafe for writers: each mount keeps its own in-memory
+cache of the vault's inodes, so two writable mounts can overwrite or hide each other's changes.
+To give a second agent a writable copy, fork the vault. `avfs vault delete` refuses while the
+vault is mounted; on Linux this is checked against the kernel's mount table, so it holds even
+when the mount's pidfile is missing.
 
 **Options:**
-- `--readonly` - Mount read-only
+- `-f, --foreground` - Run in the foreground (Ctrl-C or SIGTERM unmounts)
+- `-r, --readonly` (alias `--read-only`) - Mount read-only. Allowed for a vault that is
+  already mounted elsewhere
+- `--allow-shared` - Allow a second writable mount of a vault that is already mounted.
+  **Unsafe for writers** (see above); prefer `--read-only` or a fork
 - `--allow-other` - Allow other users to access the mount
+- `--pidfile <PATH>` - Where to record the daemon (default `~/.avfs/run/<mountpoint>.json`)
+- `--scratch <PATH>` - Serve `<PATH>` (relative to the vault root) from a per-vault directory
+  on local disk instead of the versioned store; repeatable. Use it for build output and caches
+  (`target`, `node_modules/.cache`, `.next`). Scratch content is private to the vault, never
+  checkpointed, and deleted with the vault. The path is added to the vault's
+  `.git/info/exclude`.
+- `--cache-ttl <SECS>` - How long the kernel may cache attributes and names (default 60).
+  Changes made to the vault by other processes (for example `avfs checkpoint restore`) are
+  still invalidated within about a quarter of a second
+- `--negative-ttl <SECS>` - How long the kernel may cache failed lookups (default 30; 0 disables)
+- `--writeback-cache` - Let the kernel buffer writes. Faster for many small writes; a crash of
+  the daemon can lose more unsaved data
+- `--history` - Record a file version on every save (off by default; use checkpoints)
+- `--scratch-seed` - Use with `--scratch`. If the vault already contains a real directory at a
+  scratch path (for example a `node_modules` imported with the source tree), copy it into the
+  scratch directory once (when the scratch directory is empty), then replace it in the vault
+  with the scratch link. Without this flag such a mount fails with an error that names the path
+- `--threads <N>` - Number of FUSE request threads (default 1, or `$AVFS_THREADS`). With more
+  than one thread, saving written files moves to a background thread; durability is unchanged
+  (`fsync` still waits for the save). On the machines measured so far one thread was fastest,
+  so leave the default unless your workload is mostly parallel reads
 
 **Examples:**
 ```bash
-avfs mount /mnt/myvault
-avfs mount --readonly /mnt/myvault-ro
+avfs mount task-001 ~/work/task-001
+avfs mount --scratch target task-001 ~/work/task-001
+avfs mount --scratch node_modules --scratch-seed task-001 ~/work/task-001
+avfs mount --readonly base /mnt/base-ro
+```
+
+**File watchers.** inotify-based watchers (`fs.watch`, chokidar, watchexec, cargo-watch,
+webpack/vite dev servers) see every change made *through the mount*, which is how agents and
+their tools write. They do not see changes written to the vault by another process (`avfs
+write`, `avfs checkpoint restore`, `avfs import`), because FUSE has no way to raise inotify
+events for those. Tools that need to notice such changes should poll (for example
+`CHOKIDAR_USEPOLLING=1`, `watchexec --poll`, `WATCHPACK_POLLING=true`).
+
+**Checkpoints while mounted.** `avfs checkpoint save` captures what the mount has saved, which
+is every closed or fsynced file (writes to open files are saved on close). `avfs checkpoint
+restore` works while the vault is mounted: the mount drops its cached names and attributes and
+shows the restored tree. A good agent habit:
+
+```bash
+avfs --vault task-001 checkpoint save before-migration
+# ... risky change, tests fail ...
+avfs --vault task-001 checkpoint restore before-migration
 ```
 
 ### unmount - Unmount a vault
 
 ```bash
-avfs unmount <MOUNTPOINT>
+avfs unmount [OPTIONS] <MOUNTPOINT>
 ```
 
-Unmounts a previously mounted vault.
+Unmounts the vault and waits for the mount daemon to save pending writes and exit.
+
+**Options:**
+- `-l, --lazy` - Detach now even if the mount is busy; clean up when it is no longer used
+- `--timeout <SECS>` - How long to wait for the daemon (default 30)
+
+### status - Report the state of a mount
+
+```bash
+avfs status <MOUNTPOINT>
+```
+
+Reports the state of the mount at `<MOUNTPOINT>` (one line of text, or JSON with `--json`) and
+always exits 0, so scripts can branch on `state`:
+
+- `live` - an avfs mount that answers requests
+- `stale` - the kernel still lists the mount but the daemon is gone or does not answer
+  (`Transport endpoint is not connected`); clean up with `avfs unmount --lazy` or
+  `fusermount3 -uz`
+- `not-mounted` - nothing is mounted there
+
+```bash
+$ avfs status ~/work/task-001
+/home/me/work/task-001: live (vault task-001, pid 41237)
+$ avfs status --json ~/work/task-001
+{
+  "mountpoint": "/home/me/work/task-001",
+  "state": "live",
+  "fs_type": "fuse.avfs",
+  "source": "avfs:task-001@/home/me/.avfs",
+  "vault": "task-001",
+  "pid": 41237,
+  "daemon_alive": true,
+  "error": null
+}
+```
+
+`source` is `avfs:<vault>@<avfs home>` (the home is replaced by a hash when its path has
+characters that are not safe in a mount option), so mounts from different avfs homes are told
+apart. `pid` and `vault` come from the daemon's pidfile when there is one (`null` otherwise);
+`daemon_alive` says whether that process still exists.
 
 ## Maintenance Commands
 
@@ -663,9 +799,14 @@ Removes unreferenced content and optimizes storage (VACUUM for SQLite, compactio
 avfs gc [OPTIONS]
 ```
 
+Removes content no longer referenced by any file, version or snapshot. For `--shared-blob`
+vaults this covers the shared store (every vault's references are checked) and each vault's
+private blobs.
+
 **Options:**
 - `--dry-run` - Show what would be removed
-- `--stats` - Show garbage collection statistics
+- `--grace-secs <N>` - Skip shared blobs created in the last N seconds, so a concurrent writer is
+  never raced (default 0: assumes nothing else is writing)
 
 ### maintain - Full maintenance routine
 
@@ -787,6 +928,13 @@ These options work with all commands:
 - `--version` - Show avfs version
 - `--quiet` - Suppress non-error output
 - `--verbose` - Show detailed output
+
+## Environment Variables
+
+- `AVFS_HOME` - Directory for avfs state instead of `~/.avfs`: the config file, vault
+  databases, the shared blob store, mount pidfiles (`run/`), logs, scratch directories and shell
+  history. Useful for tests and for tools that keep their vaults apart from the user's
+- `AVFS_THREADS` - Default for `avfs mount --threads`
 
 ## JSON Output
 

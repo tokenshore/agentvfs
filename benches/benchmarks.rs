@@ -24,7 +24,7 @@ use common::fixtures::{DataGenerator, LARGE_FILE, MEDIUM_FILE, SMALL_FILE};
 use common::workload::{AgentWorkload, WorkloadConfig};
 use common::{available_backends, TestVault, VaultPool};
 
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 use common::FuseTestVault;
 
 // ============================================================================
@@ -708,13 +708,13 @@ criterion_group! {
 // FUSE Benchmarks (requires fuse feature)
 // ============================================================================
 
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 use std::process::Command;
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Benchmark parallel FUSE writes with multiple threads.
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 fn bench_fuse_parallel_write(c: &mut Criterion) {
     let mut group = c.benchmark_group("fuse/parallel_write");
     group.sample_size(10);
@@ -764,7 +764,7 @@ fn bench_fuse_parallel_write(c: &mut Criterion) {
 }
 
 /// Benchmark parallel FUSE reads with multiple threads.
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 fn bench_fuse_parallel_read(c: &mut Criterion) {
     let mut group = c.benchmark_group("fuse/parallel_read");
     group.sample_size(10);
@@ -814,7 +814,7 @@ fn bench_fuse_parallel_read(c: &mut Criterion) {
 }
 
 /// Benchmark ripgrep search through FUSE-mounted filesystem.
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 fn bench_fuse_ripgrep(c: &mut Criterion) {
     let mut group = c.benchmark_group("fuse/ripgrep");
     group.sample_size(10);
@@ -863,7 +863,7 @@ fn bench_fuse_ripgrep(c: &mut Criterion) {
 }
 
 /// Benchmark parallel ripgrep searches (multiple concurrent searches).
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 fn bench_fuse_parallel_ripgrep(c: &mut Criterion) {
     let mut group = c.benchmark_group("fuse/parallel_ripgrep");
     group.sample_size(10);
@@ -912,7 +912,7 @@ fn bench_fuse_parallel_ripgrep(c: &mut Criterion) {
 }
 
 /// Benchmark parallel mixed operations (read/write/search).
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 fn bench_fuse_parallel_mixed(c: &mut Criterion) {
     let mut group = c.benchmark_group("fuse/parallel_mixed");
     group.sample_size(10);
@@ -995,7 +995,7 @@ fn bench_fuse_parallel_mixed(c: &mut Criterion) {
 }
 
 /// Benchmark FUSE directory listing.
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 fn bench_fuse_readdir(c: &mut Criterion) {
     let mut group = c.benchmark_group("fuse/readdir");
     group.sample_size(10);
@@ -1026,7 +1026,7 @@ fn bench_fuse_readdir(c: &mut Criterion) {
 }
 
 /// Benchmark FUSE metadata operations (stat/getattr).
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 fn bench_fuse_stat(c: &mut Criterion) {
     let mut group = c.benchmark_group("fuse/stat");
     group.sample_size(10);
@@ -1049,7 +1049,7 @@ fn bench_fuse_stat(c: &mut Criterion) {
 }
 
 // FUSE benchmark group
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 criterion_group! {
     name = fuse_operations;
     config = configure_criterion_long();
@@ -1063,7 +1063,7 @@ criterion_group! {
         bench_fuse_stat
 }
 
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 criterion_main!(
     single_vault_throughput,
     single_vault_concurrent,
@@ -1071,7 +1071,7 @@ criterion_main!(
     fuse_operations
 );
 
-#[cfg(not(feature = "fuse"))]
+#[cfg(not(all(feature = "fuse", unix)))]
 criterion_main!(
     single_vault_throughput,
     single_vault_concurrent,

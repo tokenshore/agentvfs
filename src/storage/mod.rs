@@ -4,6 +4,7 @@
 //! (SQLite, Sled, LMDB, etc.). Each backend implements its native concurrency model.
 
 mod blobstore;
+mod readers;
 mod sqlite;
 
 #[cfg(feature = "sled-backend")]
@@ -12,10 +13,14 @@ mod sled;
 #[cfg(feature = "lmdb-backend")]
 mod lmdb;
 
+#[cfg(all(feature = "fuse", unix))]
+pub(crate) use blobstore::hash_reader;
 pub use blobstore::BlobStore;
+#[cfg(unix)]
+pub(crate) use sqlite::now_ns;
 pub use sqlite::{
-    AuditEntry, GcStats, OrphanedBlob, PruneStats, QuotaCheck, QuotaSettings, RestoreStats,
-    SnapshotInfo, SqliteBackend, VaultStats,
+    AttrChange, AuditEntry, GcStats, ImportMeta, NodeKind, OrphanedBlob, PruneStats, QuotaCheck,
+    QuotaSettings, ReadSeek, RestoreStats, SnapshotInfo, SqliteBackend, VaultStats,
 };
 
 #[cfg(feature = "sled-backend")]
@@ -160,6 +165,15 @@ impl VaultBackend {
             BackendType::Sled => Ok(Self::Sled(SledBackend::open(path)?)),
             #[cfg(feature = "lmdb-backend")]
             BackendType::Lmdb => Ok(Self::Lmdb(LmdbBackend::open(path)?)),
+        }
+    }
+
+    /// The SQLite backend, if this vault uses it.
+    pub fn as_sqlite(&self) -> Option<&SqliteBackend> {
+        match self {
+            Self::Sqlite(backend) => Some(backend),
+            #[allow(unreachable_patterns)]
+            _ => None,
         }
     }
 

@@ -22,7 +22,7 @@ exclude = [
 clap = { version = "4", features = ["derive"] }
 
 # Database
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.31", features = ["bundled", "blob"] }
 
 # Sled embedded database (optional)
 sled = { version = "0.34", optional = true }
@@ -61,19 +61,24 @@ dirs = "5"
 hex = "0.4"
 regex = "1"
 glob = "0.3"
+ignore = "0.4"
 tempfile = "3"
 
 # Interactive shell
 rustyline = "17"
 shlex = "1"
 
-# FUSE filesystem (optional)
-fuser = { version = "0.14", optional = true }
 libc = { version = "0.2" }
 
+# FUSE filesystem (Linux and macOS; on by default through the `fuse` feature)
+[target.'cfg(unix)'.dependencies]
+fuser = { version = "0.21", optional = true }
+
 [features]
-default = []
-fuse = ["fuser"]
+default = ["fuse"]
+# Mount support (`avfs mount`, `unmount`, `status`, `proxy`). On by default; a no-op on
+# Windows. Build without it with `--no-default-features`.
+fuse = ["dep:fuser"]
 sled-backend = ["sled", "tantivy"]
 lmdb-backend = ["heed", "tantivy"]
 

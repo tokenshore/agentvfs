@@ -20,12 +20,13 @@ That makes FUSE the bridge between agentvfs storage and standard tools such as e
 
 ## Requirements
 
-FUSE support requires building with the `fuse` feature and having a system FUSE library installed.
+FUSE support is in the default build (the `fuse` feature). Mounting needs the system's FUSE
+tools: `fusermount3` and `/dev/fuse` on Linux, macFUSE on macOS.
 
 ### Linux
 
 ```bash
-sudo apt-get install libfuse3-dev
+sudo apt-get install fuse3
 ```
 
 ### macOS
@@ -37,7 +38,7 @@ brew install macfuse
 ### Build
 
 ```bash
-cargo build --release --features fuse
+cargo build --release
 ```
 
 ## Mount a Workspace
@@ -91,10 +92,18 @@ pytest
 
 ## Limitations
 
-- no symlinks
-- no hard links
-- no extended attributes
+- no extended attributes: `getxattr`, `setxattr` and `listxattr` fail with `ENOTSUP`
+- no `renameat2` with `RENAME_EXCHANGE` or `RENAME_WHITEOUT` (`EINVAL`); plain `rename` and
+  `RENAME_NOREPLACE` work
+- no device nodes or ACLs
+- one writable mount per vault: a second mount of a mounted vault needs `--read-only`, or
+  `--allow-shared`, which is unsafe for two writers (each mount caches the vault's inodes in its
+  own memory). Fork the vault instead to give another agent a writable copy. `avfs vault
+  delete` refuses while the vault is mounted
 - no deep execution policy by itself
+
+Symlinks, hard links, permission bits, nanosecond timestamps, FIFOs and Unix sockets are
+supported.
 
 The mount layer exposes a workspace. It does not decide whether the top-level command should have been allowed in the first place. That decision belongs to the proxy boundary.
 

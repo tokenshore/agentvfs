@@ -43,8 +43,9 @@ Please be respectful and constructive in all interactions. We welcome contributo
 # Build with Sled backend
 cargo build --features sled-backend
 
-# Build with FUSE support
-cargo build --features fuse
+# FUSE mount support is a default feature on Unix (no libfuse needed on Linux).
+# Build without it:
+cargo build --no-default-features
 
 # Build with all features
 cargo build --all-features

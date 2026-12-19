@@ -38,7 +38,9 @@ impl Shell {
         editor.set_helper(Some(ShellHelper::new()));
 
         let history_path = if persist_history {
-            dirs::home_dir().map(|h| h.join(".avfs").join("history"))
+            crate::vault::Config::default_base_dir()
+                .ok()
+                .map(|b| b.join("history"))
         } else {
             None
         };
@@ -225,11 +227,11 @@ impl Shell {
             Quota(crate::commands::quota::QuotaArgs),
             Audit(crate::commands::audit::AuditArgs),
             Snapshot(crate::commands::snapshot::SnapshotArgs),
-            #[cfg(feature = "fuse")]
+            #[cfg(all(feature = "fuse", unix))]
             Mount(crate::commands::mount::MountArgs),
-            #[cfg(feature = "fuse")]
+            #[cfg(all(feature = "fuse", unix))]
             Unmount(crate::commands::unmount::UnmountArgs),
-            #[cfg(feature = "fuse")]
+            #[cfg(all(feature = "fuse", unix))]
             Proxy(crate::commands::proxy::ProxyArgs),
             Pwd,
         }
@@ -281,11 +283,11 @@ impl Shell {
             CliCommands::Quota(args) => crate::commands::quota::run(args, &output, cli.vault),
             CliCommands::Audit(args) => crate::commands::audit::run(args, &output, cli.vault),
             CliCommands::Snapshot(args) => crate::commands::snapshot::run(args, &output, cli.vault),
-            #[cfg(feature = "fuse")]
+            #[cfg(all(feature = "fuse", unix))]
             CliCommands::Mount(args) => crate::commands::mount::run(args, &output),
-            #[cfg(feature = "fuse")]
+            #[cfg(all(feature = "fuse", unix))]
             CliCommands::Unmount(args) => crate::commands::unmount::run(args, &output),
-            #[cfg(feature = "fuse")]
+            #[cfg(all(feature = "fuse", unix))]
             CliCommands::Proxy(args) => crate::commands::proxy::run(args, &output, cli.vault),
             CliCommands::Pwd => {
                 if cli.json {
@@ -362,7 +364,7 @@ impl Shell {
         println!("    vault info [N]     Show vault info");
         println!("    vault fork A B     Fork vault A into B");
         println!();
-        #[cfg(feature = "fuse")]
+        #[cfg(all(feature = "fuse", unix))]
         {
             println!("  FUSE:");
             println!("    mount V M          Mount vault V at mountpoint M");

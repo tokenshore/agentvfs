@@ -33,7 +33,7 @@ pub mod cache;
 pub mod commands;
 pub mod error;
 pub mod fs;
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 pub mod mount;
 pub mod runtime;
 pub mod shell;

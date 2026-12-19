@@ -46,11 +46,11 @@ pub const COMMANDS: &[&str] = &[
     "quota",
     "audit",
     "snapshot",
-    #[cfg(feature = "fuse")]
+    #[cfg(all(feature = "fuse", unix))]
     "mount",
-    #[cfg(feature = "fuse")]
+    #[cfg(all(feature = "fuse", unix))]
     "unmount",
-    #[cfg(feature = "fuse")]
+    #[cfg(all(feature = "fuse", unix))]
     "proxy",
     // Built-in shell commands
     "exit",
@@ -70,7 +70,7 @@ pub const SUBCOMMANDS: &[(&str, &[&str])] = &[
     ("quota", &["set", "clear"]),
     ("audit", &["clear"]),
     ("tag", &["--list", "--create", "--delete", "--rename"]),
-    #[cfg(feature = "fuse")]
+    #[cfg(all(feature = "fuse", unix))]
     ("proxy", &["exec"]),
 ];
 

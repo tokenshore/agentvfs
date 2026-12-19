@@ -18,6 +18,43 @@ cargo bench -- multi_vault
 
 ---
 
+## Per-agent checkouts on real repos (vs git worktrees)
+
+[docs/benchmarks/agents-vs-worktrees.md](docs/benchmarks/agents-vs-worktrees.md) compares agentvfs
+fork-and-mount with git worktrees (cold, shared caches, sparse), fuse-overlayfs and `cp -a` on a
+real Astro/npm project and a real Cargo workspace. It measures create time, disk, first and
+incremental builds, the agent search workload and isolation, and probes FUSE correctness.
+
+The script is `scripts/bench-agents-vs-worktrees.sh`. It has been run three times: before the
+`agent-ready` fixes, after them (symlinks, hard links, modes, nanosecond times, mmap, ranged
+reads, streaming writes), and after threading (fuser 0.21, optional `--threads N`, cheaper
+small-file writes). The third run was on a much busier machine, so the table gives the second
+run's seconds and the third run's ratio to fuse-overlayfs in the same run:
+
+| per extra agent | worktree + shared caches | agentvfs fork + mount | fuse-overlayfs |
+|---|---|---|---|
+| JS (npm) ready: create + install + build | 4.1 s, 265 MiB | **2.0 s, 8 MiB** (before: 7.2 s, build only with a workaround; after threading: 1.23× overlay, 0.98× with `--threads 4`) | 2.0 s, 2 MiB |
+| Rust ready, warm `target/` inherited | 2.7 s (shared target) | **0.27 s, 1.6 MiB** (before: impossible, `target/` could not live in the mount) | 0.26 s, ~0 MiB |
+| Rust edit + rebuild | 0.66 s | 2.97 s with `target/` in the mount (after threading: 1.08× overlay); 1.15 s with `target/` on local disk | 2.63 s |
+
+| agentvfs write path | before | agent-ready | after threading |
+|---|---|---|---|
+| `npm ci` inside the mount, ÷ ext4 | failed | 2.2×\* | 1.8×\*; **1.89× re-measured** (4.06 s / 2.15 s) |
+| 1 / 8 agents unpacking 1553 entries, each in its own fork | — | 0.45 / 0.56 s | **0.32 / 0.46 s** (ext4: 0.04 / 0.09 s) |
+
+\* Correction: in these two runs the ext4 `npm ci` baseline also timed a `cp -a` of
+`node_modules` (about 20% of it), so the ext4 time was too high and the ratio too low. The raw
+data does not record the two parts separately, so these ratios cannot be recomputed. An
+independent re-measurement against a clean ext4 `npm ci` gave 4.06 s in the mount against
+2.15 s on ext4, **1.89×**. The benchmark script now times only `npm ci` on ext4.
+
+Every agentvfs correctness probe passes (`npm ci` and `cargo build` inside the mount, git, mmap,
+symlinks, exec bits), and agents writing at once in separate forks do not contend. Small-file
+write bursts are still several times slower than ext4. Four request threads help reads of many
+files but slow small-file writes, so mounts default to one.
+
+---
+
 ## Single Vault Throughput
 
 ### Write (per file)

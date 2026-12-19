@@ -28,6 +28,10 @@ pub enum VaultCommand {
         /// Also enabled by AVFS_STORAGE_MODE=shared-blob.
         #[arg(long)]
         shared_blob: bool,
+        /// Do not make the new vault the current one (by default the first vault created
+        /// becomes current)
+        #[arg(long)]
+        no_use: bool,
     },
     /// List all vaults
     List,
@@ -43,6 +47,9 @@ pub enum VaultCommand {
         /// Skip confirmation
         #[arg(short = 'y', long)]
         yes: bool,
+        /// Do not reclaim shared blobs that only this vault used
+        #[arg(long)]
+        no_gc: bool,
     },
     /// Show information about current or specified vault
     Info {
@@ -97,6 +104,7 @@ pub fn run(args: VaultArgs, output: &Output) -> Result<()> {
             name,
             backend,
             shared_blob,
+            no_use,
         } => {
             let backend_type: BackendType = backend
                 .parse()
@@ -120,11 +128,12 @@ pub fn run(args: VaultArgs, output: &Output) -> Result<()> {
                 StorageMode::SingleFile
             };
 
-            manager.create_with_mode(&name, backend_type, mode)?;
+            manager.create_with_options(&name, backend_type, mode, !no_use)?;
+            let current = manager.current_name()?.as_deref() == Some(name.as_str());
             if output.is_json() {
                 output.print_json(&serde_json::json!({
                     "created": name,
-                    "current": true,
+                    "current": current,
                     "backend": backend_type.to_string(),
                     "storage_mode": mode.as_setting(),
                 }));
@@ -171,7 +180,7 @@ pub fn run(args: VaultArgs, output: &Output) -> Result<()> {
                 println!("Now using vault: {}", name);
             }
         }
-        VaultCommand::Delete { name, yes } => {
+        VaultCommand::Delete { name, yes, no_gc } => {
             if !yes && !output.is_json() {
                 eprintln!(
                     "Warning: This will permanently delete vault '{}' and all its contents.",
@@ -180,11 +189,18 @@ pub fn run(args: VaultArgs, output: &Output) -> Result<()> {
                 eprintln!("Use -y flag to confirm deletion.");
                 return Ok(());
             }
-            manager.delete(&name)?;
+            let reclaimed = manager.delete_and_gc(&name, !no_gc)?;
             if output.is_json() {
                 output.print_json(&serde_json::json!({
                     "deleted": name,
+                    "blobs_reclaimed": reclaimed.map(|r| r.0),
+                    "bytes_reclaimed": reclaimed.map(|r| r.1),
                 }));
+            } else if let Some((blobs, bytes)) = reclaimed.filter(|r| r.0 > 0) {
+                println!(
+                    "Deleted vault: {} (reclaimed {} shared blobs, {} bytes)",
+                    name, blobs, bytes
+                );
             } else {
                 println!("Deleted vault: {}", name);
             }
