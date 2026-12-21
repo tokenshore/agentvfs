@@ -8,39 +8,62 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
-# softprops/action-gh-release needs write access on the contents scope to
-# create releases and upload assets. Without this, the default GITHUB_TOKEN
-# is read-only and every "Create Release" / "Upload artifacts" step 403s.
+# Read-only by default. softprops/action-gh-release needs write access on the
+# contents scope to create releases and upload assets, so the jobs that do that
+# get `contents: write` below; without it those steps 403.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   create-release:
     name: Create Release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
       upload_url: ${{ steps.create_release.outputs.upload_url }}
       version: ${{ steps.get_version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Get version
         id: get_version
         run: echo "version=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
 
+      # The release notes are the matching "## [X.Y.Z]" section of CHANGELOG.md.
+      # If it is missing, this job fails and the build and publish jobs don't run.
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          VERSION: ${{ steps.get_version.outputs.version }}
+        run: |
+          awk -v v="$VERSION" '
+            /^## \[/ { if (found) exit; if (index($0, "[" v "]")) { found=1; next } }
+            found && /^\[[^]]+\]: / { exit }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then
+            echo "::error::CHANGELOG.md has no '## [$VERSION]' section"
+            exit 1
+          fi
+
       - name: Create Release
         id: create_release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
         with:
           name: v${{ steps.get_version.outputs.version }}
           draft: false
           prerelease: false
+          body_path: notes.md
           generate_release_notes: true
 
   build-release:
     name: Build (${{ matrix.target }})
     needs: create-release
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -63,10 +86,12 @@ jobs:
             archive: zip
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
 
@@ -75,7 +100,7 @@ jobs:
         run: cargo install cross
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build (native)
         if: ${{ !matrix.cross }}
@@ -117,7 +142,7 @@ jobs:
           "$hash  avfs-${{ needs.create-release.outputs.version }}-${{ steps.platform.outputs.name }}.zip" | Out-File -Encoding utf8 "dist/avfs-${{ needs.create-release.outputs.version }}-${{ steps.platform.outputs.name }}.zip.sha256"
 
       - name: Upload artifacts
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
         with:
           files: |
             dist/avfs-${{ needs.create-release.outputs.version }}-${{ steps.platform.outputs.name }}.${{ matrix.archive }}
@@ -127,9 +152,11 @@ jobs:
     name: Publish Checksums
     needs: [create-release, build-release]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: artifacts
 
@@ -140,7 +167,7 @@ jobs:
           cat dist/checksums.txt || echo "No checksums found"
 
       - name: Upload checksums
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
         with:
           files: dist/checksums.txt
         if: always()
@@ -150,10 +177,12 @@ jobs:
     needs: build-release
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Publish to crates.io
         run: cargo publish
