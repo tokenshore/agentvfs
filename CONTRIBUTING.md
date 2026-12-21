@@ -97,6 +97,12 @@ cargo build --all-features
    git push origin feature/your-feature-name
    ```
 
+## Releasing
+
+1. Move the `## [Unreleased]` entries in `CHANGELOG.md` into a new `## [X.Y.Z] - YYYY-MM-DD` section and update the compare links at the bottom.
+2. Run `./release.sh --version X.Y.Z` (or bump `Cargo.toml`, then tag `vX.Y.Z` and push the tag).
+3. The release workflow creates the GitHub Release with that changelog section as its notes, builds the binaries and publishes the crate. If the section is missing, it fails before anything is built or published.
+
 ## Code Style Guidelines
 
 ### Rust Style
