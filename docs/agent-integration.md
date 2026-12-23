@@ -6,7 +6,7 @@ This guide explains how to use avfs as a sandboxed filesystem for AI agents.
 
 avfs provides a safe, isolated filesystem for AI agents to:
 - Read and write files without touching the real filesystem
-- Experiment freely with snapshot/restore for rollback
+- Experiment freely with checkpoint save/restore for rollback
 - Operate within resource quotas to prevent runaway behavior
 - Debug issues via audit logs
 
@@ -132,19 +132,24 @@ $ avfs write --json /docs/file.txt "content"
 - `0` - Success
 - `1` - Error (check JSON for details)
 
-## Snapshots
+## Checkpoints
 
-Snapshots save the entire vault state, allowing agents to experiment and rollback.
+Checkpoints save the entire vault state, allowing agents to experiment and rollback.
+
+The JSON output currently uses `snapshots` for the list and `snapshot` for the restored checkpoint name.
 
 ### Basic Workflow
 
 ```bash
 # Save state before experiment
-$ avfs snapshot save before-experiment
+$ avfs checkpoint save before-experiment --json
 {
   "name": "before-experiment",
-  "created": "2024-03-10T14:00:00Z",
-  "size_mb": 4.5
+  "created_at": "2024-03-10 14:00:00",
+  "file_count": 89,
+  "total_size": 4718592,
+  "total_size_human": "4.50 MB",
+  "description": null
 }
 
 # Agent does work...
@@ -153,44 +158,56 @@ $ avfs write /experiment/code.py "print('test')"
 $ avfs rm /important/file.txt  # Oops!
 
 # Restore to saved state
-$ avfs snapshot restore before-experiment
+$ avfs checkpoint restore before-experiment --json
 {
-  "restored": "before-experiment",
-  "previous_state": "auto-backup-1710072000"
+  "snapshot": "before-experiment",
+  "files_restored": 89,
+  "dirs_restored": 23
 }
 
 # /important/file.txt is back, /experiment is gone
 ```
 
-### Snapshot Commands
+### Checkpoint Commands
+
+Auto-generated names contain a timestamp; `<generated-name>` below is a placeholder. Use the returned `name` when restoring or deleting a checkpoint.
 
 ```bash
-# List all snapshots
-$ avfs snapshot list --json
+# List all checkpoints
+$ avfs checkpoint list --json
 {
   "snapshots": [
     {
       "name": "before-experiment",
-      "created": "2024-03-10T14:00:00Z",
-      "size_mb": 4.5
+      "created_at": "2024-03-10 14:00:00",
+      "file_count": 89,
+      "total_size": 4718592,
+      "total_size_human": "4.50 MB",
+      "description": null
     },
     {
       "name": "initial",
-      "created": "2024-03-10T10:00:00Z",
-      "size_mb": 1.2
+      "created_at": "2024-03-10 10:00:00",
+      "file_count": 12,
+      "total_size": 1258291,
+      "total_size_human": "1.20 MB",
+      "description": null
     }
   ]
 }
 
-# Delete a snapshot
-$ avfs snapshot delete initial
+# Delete a checkpoint
+$ avfs checkpoint delete initial
 
-# Create snapshot with auto-generated name
-$ avfs snapshot save
+# Create checkpoint with auto-generated name
+$ avfs checkpoint save --json
 {
-  "name": "snapshot-1710072000",
-  "created": "2024-03-10T14:00:00Z",
-  "size_mb": 4.5
+  "name": "<generated-name>",
+  "created_at": "2024-03-10 14:00:00",
+  "file_count": 89,
+  "total_size": 4718592,
+  "total_size_human": "4.50 MB",
+  "description": null
 }
 ```
 
@@ -200,19 +217,19 @@ $ avfs snapshot save
 def experiment_safely(avfs, experiment_fn):
     """Run experiment with automatic rollback on failure."""
     # Save state
-    snapshot = avfs.run("snapshot", "save")
-    snapshot_name = snapshot["name"]
+    checkpoint = avfs.run("checkpoint", "save")
+    checkpoint_name = checkpoint["name"]
 
     try:
         result = experiment_fn()
         return {"success": True, "result": result}
     except Exception as e:
         # Rollback on failure
-        avfs.run("snapshot", "restore", snapshot_name)
+        avfs.run("checkpoint", "restore", checkpoint_name)
         return {"success": False, "error": str(e), "rolled_back": True}
     finally:
-        # Clean up snapshot
-        avfs.run("snapshot", "delete", snapshot_name)
+        # Clean up checkpoint
+        avfs.run("checkpoint", "delete", checkpoint_name)
 ```
 
 ## Quotas
@@ -421,14 +438,14 @@ class VFSAgent:
 
     def checkpoint(self, name=None):
         """Save current state."""
-        args = ["snapshot", "save"]
+        args = ["checkpoint", "save"]
         if name:
             args.append(name)
         return self.run(*args)
 
     def rollback(self, name):
         """Restore to checkpoint."""
-        return self.run("snapshot", "restore", name)
+        return self.run("checkpoint", "restore", name)
 
     def read(self, path):
         """Read file contents."""
@@ -555,13 +572,13 @@ def diagnose_issue(agent):
     print(f"Files written: {len(writes)}")
 ```
 
-### 5. Clean Up Snapshots
+### 5. Clean Up Checkpoints
 ```python
-def cleanup_old_snapshots(agent, keep=5):
-    snapshots = agent.run("snapshot", "list")["snapshots"]
+def cleanup_old_checkpoints(agent, keep=5):
+    checkpoints = agent.run("checkpoint", "list")["snapshots"]
 
     # Sort by date, delete oldest
-    snapshots.sort(key=lambda s: s["created"])
-    for snap in snapshots[:-keep]:
-        agent.run("snapshot", "delete", snap["name"])
+    checkpoints.sort(key=lambda c: c["created_at"])
+    for checkpoint in checkpoints[:-keep]:
+        agent.run("checkpoint", "delete", checkpoint["name"])
 ```
