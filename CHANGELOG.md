@@ -55,6 +55,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `CONTRIBUTING.md` with contribution guidelines
 
 ### Fixed
+- `avfs proxy exec` no longer fails with `UNIQUE constraint failed: snapshots.name` when two
+  runs on the same vault start within the same second: automatic checkpoint names now have
+  millisecond precision (`checkpoint-YYYYMMDD-HHMMSS-mmm`) and get a `-2`, `-3`, ... suffix if
+  the name is already taken (#37)
 - A failed `avfs mount` over a live mount no longer deletes the live mount's pidfile (after
   which `vault delete` deleted a vault that was still mounted). A mount daemon removes only a
   pidfile it wrote that still records its own pid.
