@@ -726,6 +726,63 @@ fn daemon_exits_when_unmounted_externally() {
 }
 
 #[test]
+fn proxy_timeout_returns_output_and_checkpoint() {
+    require_fuse!();
+
+    for (script, exit_code) in [
+        ("echo started; echo warning >&2; sleep 5; echo finished", -1),
+        (
+            "trap 'exit 0' TERM; echo started; echo warning >&2; sleep 5; echo finished",
+            0,
+        ),
+    ] {
+        for json in [false, true] {
+            let env = Env::new();
+            env.vault("v");
+            let mut cmd = Command::new(avfs_bin());
+            cmd.env("HOME", env.path());
+            if json {
+                cmd.arg("--json");
+            }
+            let out = cmd
+                .args([
+                    "--vault",
+                    "v",
+                    "proxy",
+                    "exec",
+                    "--timeout",
+                    "300",
+                    "--",
+                    "sh",
+                    "-c",
+                    script,
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(1));
+            if json {
+                let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(value["kind"], "proxy_exec_result");
+                assert_eq!(value["success"], false);
+                assert_eq!(value["result"]["timed_out"], true);
+                assert_eq!(value["result"]["exit_code"], exit_code);
+                assert_eq!(value["result"]["stdout"], "started\n");
+                assert!(value["result"]["stderr"]
+                    .as_str()
+                    .unwrap()
+                    .contains("warning"));
+                assert!(!value["result"]["checkpoint"].as_str().unwrap().is_empty());
+            } else {
+                assert_eq!(out.stdout, b"started\n");
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(stderr.contains("warning"));
+                assert!(stderr.contains("(timed out)"));
+            }
+        }
+    }
+}
+
+#[test]
 fn checkpoint_restore_while_mounted() {
     require_fuse!();
     let env = Env::new();
