@@ -95,4 +95,4 @@ If the external command exits with a non-zero status, avfs returns the exit code
 
 ## See Also
 
-- [`proxy exec`](proxy.md) - Policy-gated execution inside a mounted workspace
+- [`proxy exec`](commands.md#proxy-exec---policy-gated-execution-inside-a-mounted-workspace) - Policy-gated execution inside a mounted workspace
