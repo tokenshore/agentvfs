@@ -22,16 +22,16 @@ exclude = [
 clap = { version = "4", features = ["derive"] }
 
 # Database
-rusqlite = { version = "0.31", features = ["bundled", "blob"] }
+rusqlite = { version = "0.44", features = ["bundled", "blob"] }
 
 # Sled embedded database (optional)
 sled = { version = "0.34", optional = true }
 
 # Full-text search for Sled/LMDB backend (optional)
-tantivy = { version = "0.22", optional = true }
+tantivy = { version = "0.27", optional = true }
 
 # LMDB embedded database (optional)
-heed = { version = "0.20", optional = true }
+heed = { version = "0.23", optional = true }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -44,20 +44,20 @@ mimalloc = { version = "0.1", default-features = false }
 rkyv = "0.8"
 
 # Thread-safe locks
-parking_lot = "0.12"
+parking_lot = "0.13"
 
 # Hashing
-sha2 = "0.10"
+sha2 = "0.11"
 
 # Error handling
-thiserror = "1"
+thiserror = "2"
 anyhow = "1"
 
 # Time
 chrono = { version = "0.4", features = ["serde"] }
 
 # Utilities
-dirs = "5"
+dirs = "7"
 hex = "0.4"
 regex = "1"
 glob = "0.3"
@@ -65,8 +65,8 @@ ignore = "0.4"
 tempfile = "3"
 
 # Interactive shell
-rustyline = "17"
-shlex = "1"
+rustyline = "19"
+shlex = "2"
 
 libc = { version = "0.2" }
 
@@ -86,9 +86,9 @@ lmdb-backend = ["heed", "tantivy"]
 assert_cmd = "2.0"
 predicates = "3.0"
 assert_fs = "1.1"
-criterion = { version = "0.5", features = ["html_reports"] }
+criterion = { version = "0.8", features = ["html_reports"] }
 rayon = "1.10"
-rand = { version = "0.8", features = ["small_rng"] }
+rand = { version = "0.9", features = ["small_rng"] }
 memory-stats = "1.2"
 
 [[bench]]
