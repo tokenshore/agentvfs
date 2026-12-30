@@ -55,6 +55,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `CONTRIBUTING.md` with contribution guidelines
 
 ### Fixed
+- Auto-checkpoint names include sub-second precision and a sequence number, so two `avfs proxy exec` runs in the same second no longer collide (#37).
 - A failed `avfs mount` over a live mount no longer deletes the live mount's pidfile (after
   which `vault delete` deleted a vault that was still mounted). A mount daemon removes only a
   pidfile it wrote that still records its own pid.
