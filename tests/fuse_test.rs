@@ -1233,3 +1233,26 @@ fn second_mount_of_a_vault_needs_read_only_or_allow_shared() {
     // Once unmounted, the vault mounts normally again.
     let _again = env.mount_at("v", "b", &[]);
 }
+
+#[test]
+fn back_to_back_proxy_execs_get_distinct_checkpoints() {
+    require_fuse!();
+    let env = Env::new();
+    env.vault("v");
+    // Two mutating runs in quick succession used to collide on a per-second checkpoint name.
+    let checkpoints: Vec<String> = (0..2)
+        .map(|_| {
+            let out = env.avfs(&["--json", "--vault", "v", "proxy", "exec", "--", "true"]);
+            let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+            json["result"]["checkpoint"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no checkpoint in {out}"))
+                .to_owned()
+        })
+        .collect();
+    assert_ne!(checkpoints[0], checkpoints[1]);
+    for name in &checkpoints {
+        assert!(name.starts_with("checkpoint-"), "unexpected name {name}");
+        env.avfs(&["--vault", "v", "checkpoint", "restore", name]);
+    }
+}

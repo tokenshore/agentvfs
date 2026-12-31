@@ -613,7 +613,7 @@ avfs proxy exec --timeout 600000 -- ./long-build.sh
     "stdout": "...",
     "stderr": "...",
     "changed_files": ["/src/lib.rs"],
-    "checkpoint": "checkpoint-20260404-120000",
+    "checkpoint": "checkpoint-20260404-120000-123",
     "timed_out": false,
     "state": "completed"
   }
