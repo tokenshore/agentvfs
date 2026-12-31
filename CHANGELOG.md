@@ -46,6 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - LMDB storage backend with Tantivy full-text search (optional feature: `lmdb-backend`)
 - Sled storage backend with Tantivy full-text search (optional feature: `sled-backend`)
 - Comprehensive test suite with unit and integration tests
+- CLI integration tests for `avfs grep` and `avfs find` covering patterns, filters, limits and `--json` output
 - GitHub Actions CI/CD pipelines for automated testing and releases
 - Root-level `install.sh` script for easy installation with `--features` and `--quiet` options
 - Root-level `release.sh` script for release automation with `--no-tag` option

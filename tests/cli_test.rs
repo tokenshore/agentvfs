@@ -376,6 +376,189 @@ fn test_search() {
         .stdout(predicate::str::contains("searchable.txt"));
 }
 
+fn avfs_in(home: &tempfile::TempDir, args: &[&str]) -> assert_cmd::assert::Assert {
+    avfs()
+        .env("HOME", home.path())
+        .env("AVFS_HOME", home.path().join(".avfs"))
+        .args(args)
+        .assert()
+}
+
+fn search_vault() -> tempfile::TempDir {
+    let home = tempdir().unwrap();
+    avfs_in(&home, &["vault", "create", "test-vault"]).success();
+    home
+}
+
+#[test]
+fn test_grep_regex_and_no_match() {
+    let home = search_vault();
+    avfs_in(
+        &home,
+        &["write", "/log.txt", "error 42\nerror abc\nError 7"],
+    )
+    .success();
+
+    avfs_in(&home, &["grep", "^error [0-9]+$"])
+        .success()
+        .stdout(predicate::str::contains("/log.txt:"))
+        .stdout(predicate::str::contains("error 42"))
+        .stdout(predicate::str::contains("1 match(es) found"));
+    avfs_in(&home, &["grep", "missing"])
+        .success()
+        .stdout("No matches found for pattern: missing\n");
+}
+
+#[test]
+fn test_grep_ignore_case_and_line_numbers_json() {
+    let home = search_vault();
+    avfs_in(&home, &["write", "/notes", "start\nRust\n\nRUST"]).success();
+
+    let out = avfs_in(&home, &["--json", "grep", "-i", "-n", "rust"]).success();
+    let json: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(json["pattern"], "rust");
+    assert_eq!(json["count"], 2);
+    assert_eq!(
+        json["matches"],
+        serde_json::json!([
+            {"path": "/notes", "line_number": 2, "line": "Rust"},
+            {"path": "/notes", "line_number": 4, "line": "RUST"}
+        ])
+    );
+}
+
+#[test]
+fn test_grep_path_scope() {
+    let home = search_vault();
+    avfs_in(&home, &["mkdir", "/docs"]).success();
+    avfs_in(&home, &["write", "/docs/inside", "needle"]).success();
+    avfs_in(&home, &["write", "/outside", "needle"]).success();
+
+    avfs_in(&home, &["grep", "needle", "/docs"])
+        .success()
+        .stdout(predicate::str::contains("/docs/inside:"))
+        .stdout(predicate::str::contains("/outside").not());
+}
+
+#[test]
+fn test_grep_limit_counts_lines() {
+    let home = search_vault();
+    avfs_in(&home, &["write", "/log", "hit one\nhit two"]).success();
+
+    avfs_in(&home, &["grep", "hit", "--limit", "1"])
+        .success()
+        .stdout(predicate::str::contains("hit one"))
+        .stdout(predicate::str::contains("hit two").not())
+        .stdout(predicate::str::contains("1 match(es) found"));
+}
+
+#[test]
+fn test_grep_invalid_regex() {
+    let home = search_vault();
+    avfs_in(&home, &["grep", "["])
+        .failure()
+        .stderr(predicate::str::contains("Invalid regex pattern"));
+}
+
+#[test]
+fn test_find_name_glob() {
+    let home = search_vault();
+    avfs_in(&home, &["mkdir", "/docs"]).success();
+    avfs_in(&home, &["write", "/docs/note.txt", "text"]).success();
+    avfs_in(&home, &["write", "/docs/note.log", "log"]).success();
+
+    avfs_in(&home, &["find", "--name", "*.txt"])
+        .success()
+        .stdout("/docs/note.txt\n");
+}
+
+#[test]
+fn test_find_file_and_directory_types() {
+    let home = search_vault();
+    avfs_in(&home, &["mkdir", "/docs"]).success();
+    avfs_in(&home, &["write", "/docs/note", "text"]).success();
+
+    avfs_in(&home, &["find", "--type", "f"])
+        .success()
+        .stdout("/docs/note\n");
+    avfs_in(&home, &["find", "--type", "d"])
+        .success()
+        .stdout("/docs\n");
+}
+
+#[test]
+fn test_find_inclusive_size_bounds_json() {
+    let home = search_vault();
+    avfs_in(&home, &["write", "/small", "abc"]).success();
+    avfs_in(&home, &["write", "/exact", "abcd"]).success();
+    avfs_in(&home, &["write", "/large", "abcde"]).success();
+
+    avfs_in(&home, &["find", "--min-size", "5"])
+        .success()
+        .stdout("/large\n");
+    avfs_in(&home, &["find", "--max-size", "3"])
+        .success()
+        .stdout("/small\n");
+    let out = avfs_in(
+        &home,
+        &["--json", "find", "--min-size", "4", "--max-size", "4"],
+    )
+    .success();
+    let json: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(json["count"], 1);
+    assert_eq!(
+        json["results"],
+        serde_json::json!([{"path": "/exact", "file_type": "file", "size": 4}])
+    );
+}
+
+#[test]
+fn test_find_depth_one() {
+    let home = search_vault();
+    avfs_in(&home, &["mkdir", "/docs"]).success();
+    avfs_in(&home, &["mkdir", "/docs/sub"]).success();
+    avfs_in(&home, &["write", "/docs/note", "text"]).success();
+    avfs_in(&home, &["write", "/docs/sub/deep", "text"]).success();
+
+    avfs_in(&home, &["find", "--type", "f"])
+        .success()
+        .stdout(predicate::str::contains("/docs/sub/deep"));
+    // The starting directory is searched at depth zero.
+    avfs_in(&home, &["find", "--depth", "1", "--type", "f"])
+        .success()
+        .stdout("/docs/note\n");
+}
+
+#[test]
+fn test_find_tag_and_metadata() {
+    let home = search_vault();
+    avfs_in(&home, &["write", "/first", "one"]).success();
+    avfs_in(&home, &["write", "/second", "two"]).success();
+    avfs_in(&home, &["write", "/untagged", "three"]).success();
+    avfs_in(&home, &["tag", "/first", "important"]).success();
+    avfs_in(&home, &["tag", "/second", "draft"]).success();
+    avfs_in(&home, &["meta", "/first", "author", "alice"]).success();
+    avfs_in(&home, &["meta", "/second", "author", "bob"]).success();
+
+    avfs_in(&home, &["find", "--tag", "important"])
+        .success()
+        .stdout("/first\n");
+    avfs_in(&home, &["find", "--meta", "author=bob"])
+        .success()
+        .stdout("/second\n");
+}
+
+#[test]
+fn test_find_limit() {
+    let home = search_vault();
+    avfs_in(&home, &["write", "/first", "one"]).success();
+    avfs_in(&home, &["write", "/second", "two"]).success();
+
+    avfs_in(&home, &["find", "--limit", "1"])
+        .success()
+        .stdout(predicate::in_iter(["/first\n", "/second\n"]));
+}
+
 #[test]
 fn test_tags() {
     let home = tempdir().unwrap();
