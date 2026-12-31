@@ -107,6 +107,9 @@ fn run_exec(args: ProxyExecArgs, output: &Output, vault: Option<String>) -> Resu
     if result.exit_code != 0 {
         return Err(VfsError::ExitStatus(result.exit_code));
     }
+    if result.timed_out {
+        return Err(VfsError::ExitStatus(1));
+    }
 
     Ok(())
 }

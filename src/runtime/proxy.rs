@@ -15,6 +15,9 @@ use crate::runtime::mount_session::MountSession;
 use crate::runtime::policy::PolicyEngine;
 use crate::runtime::workspace::WorkspaceService;
 
+#[cfg(unix)]
+const TIMEOUT_TERMINATION_GRACE: Duration = Duration::from_millis(250);
+
 /// Tracks the execution state and acquired resources for guaranteed cleanup.
 struct ExecutionContext {
     state: ProxyExecutionState,
@@ -275,6 +278,12 @@ fn execute_command_with_timeout(
             cmd.stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
 
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
+            }
+
             let mut child = cmd.spawn().map_err(VfsError::Io)?;
 
             let timeout = Duration::from_millis(ms);
@@ -296,17 +305,25 @@ fn execute_command_with_timeout(
                 })
             });
 
-            let status = loop {
+            let (status, timed_out) = loop {
                 match child.try_wait().map_err(VfsError::Io)? {
-                    Some(status) => break status,
+                    Some(status) => break (status, false),
                     None => {
                         if start.elapsed() >= timeout {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            return Err(VfsError::InvalidInput(format!(
-                                "proxy execution timed out after {}ms",
-                                ms
-                            )));
+                            #[cfg(unix)]
+                            {
+                                let pgid = child.id() as libc::pid_t;
+                                // Signal descendants too: they may hold the output pipes open.
+                                // Keep the child unreaped until after SIGKILL so the group ID
+                                // cannot be reused, even if the child exits during the grace period.
+                                unsafe { libc::kill(-pgid, libc::SIGTERM) };
+                                std::thread::sleep(TIMEOUT_TERMINATION_GRACE);
+                                unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                            }
+                            #[cfg(not(unix))]
+                            child.kill().map_err(VfsError::Io)?;
+
+                            break (child.wait().map_err(VfsError::Io)?, true);
                         }
                         std::thread::sleep(Duration::from_millis(10));
                     }
@@ -326,7 +343,7 @@ fn execute_command_with_timeout(
                     stdout,
                     stderr,
                 },
-                false,
+                timed_out,
             ))
         }
     }
@@ -336,4 +353,91 @@ fn auto_mountpoint_path(vault: &str) -> PathBuf {
     let pid = std::process::id();
     let timestamp = chrono::Utc::now().timestamp_millis();
     std::env::temp_dir().join(format!("avfs-proxy-{}-{}-{}", vault, pid, timestamp))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    fn execute_shell(script: &str, timeout: ExecutionTimeout) -> (std::process::Output, bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let request = ExecutionRequest {
+            vault: Some("test".to_string()),
+            cwd: "/".to_string(),
+            readonly: false,
+            keep_mount: false,
+            mountpoint: None,
+            checkpoint_mode: CheckpointMode::Auto,
+            command: CommandSpec::Argv(vec!["sh".into(), "-c".into(), script.into()]),
+            timeout,
+        };
+        let start = Instant::now();
+        let result =
+            execute_command_with_timeout(&request, "test", dir.path(), dir.path(), timeout)
+                .unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "execution waited for a descendant to finish: {:?}",
+            start.elapsed()
+        );
+        result
+    }
+
+    #[test]
+    fn timeout_preserves_output_and_terminates_process_group() {
+        let (output, timed_out) = execute_shell(
+            "echo started; echo warning >&2; sleep 5; echo finished",
+            ExecutionTimeout::Millis(300),
+        );
+        assert!(timed_out);
+        assert_eq!(output.status.signal(), Some(libc::SIGTERM));
+        assert_eq!(output.stdout, b"started\n");
+        assert_eq!(output.stderr, b"warning\n");
+    }
+
+    #[test]
+    fn timeout_allows_sigterm_cleanup() {
+        let (output, timed_out) = execute_shell(
+            "trap 'echo stopped >&2; exit 0' TERM; echo started; sleep 5; echo finished",
+            ExecutionTimeout::Millis(300),
+        );
+        assert!(timed_out);
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(output.stdout, b"started\n");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("stopped"));
+    }
+
+    #[test]
+    fn timeout_escalates_when_sigterm_is_ignored() {
+        let (output, timed_out) = execute_shell(
+            "trap '' TERM; echo started; sleep 5; echo finished",
+            ExecutionTimeout::Millis(300),
+        );
+        assert!(timed_out);
+        assert_eq!(output.status.signal(), Some(libc::SIGKILL));
+        assert_eq!(output.stdout, b"started\n");
+    }
+
+    #[test]
+    fn timeout_kills_descendants_even_after_shell_exits() {
+        let (output, timed_out) = execute_shell(
+            "trap 'exit 0' TERM; (trap '' TERM; echo started; sleep 5) & wait",
+            ExecutionTimeout::Millis(300),
+        );
+        assert!(timed_out);
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(output.stdout, b"started\n");
+    }
+
+    #[test]
+    fn completed_command_is_not_timed_out() {
+        for timeout in [ExecutionTimeout::None, ExecutionTimeout::Millis(5_000)] {
+            let (output, timed_out) = execute_shell("echo done; echo warning >&2; exit 7", timeout);
+            assert!(!timed_out);
+            assert_eq!(output.status.code(), Some(7));
+            assert_eq!(output.stdout, b"done\n");
+            assert_eq!(output.stderr, b"warning\n");
+        }
+    }
 }

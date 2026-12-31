@@ -93,6 +93,20 @@ If the external command exits with a non-zero status, avfs returns the exit code
 - Temp files are created in the system temp directory
 - Always validate commands before running them in automated workflows
 
+## Proxy Execution Timeouts
+
+`avfs proxy exec --timeout <ms> -- <COMMAND>...` limits command execution time
+(default: 300000 ms; `0` disables the timeout). On Unix, a timeout sends SIGTERM
+to the command's process group, allows 250 ms for cleanup, then sends SIGKILL to
+any remaining processes in that group.
+
+With `--json`, a timeout returns a `proxy_exec_result` envelope with
+`success: false` and `result.timed_out: true`, including captured stdout/stderr
+and the checkpoint name if one was created. In human output, captured output is
+printed along with `(timed out)` on stderr. The CLI exits non-zero even if a
+SIGTERM handler exits successfully; the result retains the child's exit code
+(`-1` when terminated by a signal).
+
 ## See Also
 
 - [`proxy exec`](proxy.md) - Policy-gated execution inside a mounted workspace

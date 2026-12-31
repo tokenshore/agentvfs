@@ -264,7 +264,7 @@ impl ExecutionEnvelope {
     pub const KIND: &'static str = "proxy_exec_result";
 
     pub fn new(request: &ExecutionRequest, result: ExecutionResult) -> Self {
-        let success = result.exit_code == 0;
+        let success = result.exit_code == 0 && !result.timed_out;
 
         Self {
             schema_version: Self::SCHEMA_VERSION,
@@ -320,7 +320,7 @@ mod tests {
             timed_out: false,
         };
 
-        let value = serde_json::to_value(ExecutionEnvelope::new(&request, result)).unwrap();
+        let value = serde_json::to_value(ExecutionEnvelope::new(&request, result.clone())).unwrap();
 
         assert_eq!(value["schema_version"], 1);
         assert_eq!(value["kind"], "proxy_exec_result");
@@ -332,5 +332,17 @@ mod tests {
             "allow_with_checkpoint"
         );
         assert_eq!(value["result"]["decision"]["categories"][0], "mutating");
+
+        let mut result = result;
+        result.exit_code = 0;
+        assert!(ExecutionEnvelope::new(&request, result.clone()).success);
+        result.timed_out = true;
+        let value = serde_json::to_value(ExecutionEnvelope::new(&request, result)).unwrap();
+        assert_eq!(value["success"], false);
+        assert_eq!(value["result"]["exit_code"], 0);
+        assert_eq!(value["result"]["timed_out"], true);
+        assert_eq!(value["result"]["stdout"], "stdout");
+        assert_eq!(value["result"]["stderr"], "stderr");
+        assert_eq!(value["result"]["checkpoint"], "checkpoint-20260404-120000");
     }
 }
