@@ -35,8 +35,7 @@ Creates a new vault in the default location (`~/.avfs/vaults/<name>.avfs`).
 
 ```bash
 $ avfs vault create myproject
-Created vault 'myproject' at ~/.avfs/vaults/myproject.avfs
-Switched to vault 'myproject'
+Created vault: myproject (backend: sqlite, storage: single-file)
 ```
 
 ### Custom Location
@@ -61,10 +60,12 @@ avfs vault create archive --path /data/archives/2024.avfs
 ### Create Without Switching
 
 ```bash
-avfs vault create experiments --no-switch
+avfs vault create experiments --no-use
 ```
 
-Creates the vault but keeps the current vault active.
+A new vault becomes the current vault only when no vault is current yet; `--no-use` skips
+that, so the vault is created without being selected. Switch to it later with
+`avfs vault use experiments`.
 
 ## Listing Vaults
 
@@ -169,17 +170,16 @@ Delete a vault permanently:
 
 ```bash
 $ avfs vault delete experiments
-This will permanently delete vault 'experiments' and all its contents.
-Are you sure? [y/N] y
-Deleted vault 'experiments'
+Warning: This will permanently delete vault 'experiments' and all its contents.
+Use -y flag to confirm deletion.
 ```
 
-### Force Delete
+### Confirm Deletion
 
-Skip confirmation prompt:
+Pass `-y` or `--yes` to confirm deletion:
 
 ```bash
-avfs vault delete experiments --force
+avfs vault delete experiments --yes
 ```
 
 ### Cannot Delete Active Vault
